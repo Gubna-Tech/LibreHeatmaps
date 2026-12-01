@@ -104,8 +104,6 @@ Open **Activity statistics** to switch between **Overview** and **Activities**. 
 
 Selecting a record opens its route over a dark online map when map tiles are enabled, or a local route outline otherwise. **Settings → Appearance → Display units** persists miles/°F or kilometers/°C across statistics and activity editing. The optional **custom cycling speed filter** defaults to 50 mph, can be changed in Settings, and displays its threshold in your selected units without editing your recordings. Optional **Insights → Garmin & advanced activity data** show available device-recorded cycling cadence, total cycles/strokes, power, heart-rate, and training fields, without estimating missing values. The **Cycle paths** overlay stays beneath your heatmap and has just two controls: **Show** and **Overlay color**. The transparent CyclOSM tile overlay uses your color at all supported zoom levels, drawing one level of higher-detail tiles where the on-screen request budget permits so more paths remain visible at wider scales. No second cycling source or separate path-type editor is required. CyclOSM determines which cycling features exist in tiles at each zoom; extremely wide views can still omit individual paths.
 
-The navigation uses evenly spaced square navy-and-gold buttons, including Settings and Exit, with restrained hover and active states and reduced-motion support. The compact Time Lens sits at the bottom of the heatmap, and map attribution remains visible. Displayed dates use U.S. month-first notation. Telemetry, comparisons, and GPS-repair diagnostics follow the selected speed, distance, temperature, and elevation units; original GPS and sensor measurements are preserved.
-
 ---
 
 ## Settings
