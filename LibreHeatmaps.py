@@ -38,7 +38,7 @@ import webbrowser
 import zipfile
 import zlib
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 DEFAULT_WEB_PORT = 63120   
 FORMATS = (".fit", ".fit.gz", ".gpx", ".gpx.gz", ".tcx", ".tcx.gz", ".kml", ".kml.gz", ".kmz", ".geojson", ".geojson.gz")
 MAP_FORMAT_LIMIT = 64 * 1024 * 1024   
@@ -1765,7 +1765,9 @@ def import_job(path, display_name):
             else:
                 set_job(total=1, message="Reading activity")
                 size = os.stat(path).st_size
-                key = hashlib.sha256((display_name.casefold() + ":" + str(size) + ":" + hashlib.sha256(Path(path).read_bytes()[:1024 * 1024]).hexdigest()).encode()).hexdigest()
+                with open(path, "rb") as digest_source:
+                    prefix_hash = hashlib.sha256(digest_source.read(1024 * 1024)).hexdigest()
+                key = hashlib.sha256((display_name.casefold() + ":" + str(size) + ":" + prefix_hash).encode()).hexdigest()
                 with open(path, "rb") as file:
                     outcome = insert_activity(con, display_name, key, file, {})
                 if outcome == "added":
@@ -2150,6 +2152,7 @@ def garmin_personal_status():
     if state['connected'] and state['message'].startswith('Connect your personal Garmin API key'):
         state['message'] = 'Saved Garmin key found. Automatic verification will run at startup; Sync now checks immediately.'
     state['method'] = 'Garmin Connect Personal API (not direct Edge-to-PC Wi-Fi)'
+    state['auto_sync_enabled'] = provider_auto_sync_enabled('garmin')
     state['sync_interval_minutes'] = load_garmin_sync_minutes()
     state['history'] = garmin_history_state()
     return state
@@ -2255,25 +2258,34 @@ def garmin_personal_access_token(api_key, force_refresh=False):
 
 
 def garmin_personal_activity_ids(bearer, max_items=25):
+    """Fill the configured recent window even when Garmin serves short pages."""
     if type(max_items) is not int or not 1 <= max_items <= 100:
         raise ValueError("Garmin recent activity count must be from 1 to 100")
-    found=[]
-    for start in range(0,max_items,100):
-        page_size=min(100,max_items-start)
-        route='/activitylist-service/activities/search/activities?start={}&limit={}'.format(start,page_size)
-         
-        data=json.loads(garmin_personal_http('GET',route,bearer,limit=8*1024*1024,accept='application/json'))
-        if not isinstance(data,list):
+    found = []
+    seen = set()
+    offset = 0
+    while len(found) < max_items:
+        page_size = min(100, max_items - len(found))
+        route = '/activitylist-service/activities/search/activities?start={}&limit={}'.format(offset, page_size)
+        data = json.loads(garmin_personal_http('GET', route, bearer, limit=8*1024*1024, accept='application/json'))
+        if not isinstance(data, list) or len(data) > 100:
             raise ValueError('Unexpected Garmin activity list response')
-        for item in data:
-            if isinstance(item,dict):
-                aid=item.get('activityId') or item.get('activity_id')
-                if isinstance(aid,int) and 0 < aid < 10**18:
-                    found.append(aid)
-        if len(data)<page_size:
+        if not data:
             break
-    return list(dict.fromkeys(found))[:max_items]
-
+        offset += len(data)
+        page_added = 0
+        for item in data:
+            if isinstance(item, dict):
+                aid = item.get('activityId') or item.get('activity_id')
+                if isinstance(aid, int) and 0 < aid < 10**18 and aid not in seen:
+                    found.append(aid)
+                    seen.add(aid)
+                    page_added += 1
+        if not page_added:
+            raise ValueError('Garmin returned an overlapping activity page; retry later')
+        if offset > 1000000:
+            raise ValueError('Garmin activity offset exceeds safe limit')
+    return found[:max_items]
 
 
 def garmin_personal_activity_page(bearer, start, limit=GARMIN_HISTORY_PAGE_SIZE):
@@ -2460,12 +2472,12 @@ def garmin_personal_sync_job():
             if garmin_personal_key() != key:
                 set_job(status='error',message='Garmin connection removed or changed during sync')
                 return
-            message='Garmin: {} new rides, {} previously imported, {} download failures; {} of {} recent activities downloaded.'.format(added,skipped,failed,checked,discovered)
+            message='Garmin recent check (up to {}): {} returned, {} missing checked, {} new rides, {} previously imported, {} download failures. Older rides require Import full history in Settings.'.format(load_garmin_recent_count(),discovered,checked,added,skipped,failed)
             if saved:message+=' {} original FIT files saved.'.format(saved)
             if save_failures:message+=' {} optional original-file saves failed.'.format(save_failures)
             if first_error:message+=' '+first_error
             message+=folder_warning
-            if not checked and not failed:message='Garmin account verified. No missing rides among the {} most recent activities checked. For older recordings, choose Import full history in Settings.'.format(discovered)+folder_warning
+            if not checked and not failed:message='Garmin checked {} recent activities (window up to {}); no missing rides in that window. For older rides, open Settings → Imports & connections → Import full history.'.format(discovered,load_garmin_recent_count())+folder_warning
             set_job(status='error' if failed else 'done',message=message)
             with GARMIN_STATUS_LOCK:
                 GARMIN_STATUS.update(running=False,last_sync=dt.datetime.now().isoformat(timespec='seconds'),message=message,added=added,skipped=skipped,failed=failed,checked=checked,discovered=discovered,stored=saved,first_error=first_error,authenticated=True)
@@ -2518,6 +2530,7 @@ def garmin_personal_history_job():
             with db_connect() as con:
                 present = garmin_local_activity_ids(con)
                 saved = dict(con.execute("SELECT key,value FROM app_settings WHERE key LIKE 'garmin_personal_saved:%' OR key LIKE 'garmin_personal_nogps:%'"))
+            previous_page_ids = None
             while True:
                 history = garmin_history_state()
                 if not history['active'] or garmin_personal_key() != key:
@@ -2536,6 +2549,9 @@ def garmin_personal_history_job():
                 stage = 'historical activity discovery'
                 ids, bearer = garmin_retry_auth_request(
                     lambda b: garmin_personal_activity_page(b, offset), key, bearer)
+                if ids and ids == previous_page_ids:
+                    raise ValueError('Garmin repeated an activity page; retry scheduled rather than looping indefinitely')
+                previous_page_ids = ids
                 if not ids:
                     final = 'Full Garmin history complete: {} activities reviewed; {} new rides imported. Original GPS files preserved.'.format(
                         history['reviewed'], history['imported'])
@@ -2631,22 +2647,6 @@ def garmin_personal_history_job():
                                                  history['reviewed']+1, history['imported']+newly_added))
                     if needs and GARMIN_HISTORY_REQUEST_DELAY_SECONDS:
                         time.sleep(GARMIN_HISTORY_REQUEST_DELAY_SECONDS)
-                if len(ids) < GARMIN_HISTORY_PAGE_SIZE and garmin_history_state()['active']:
-                     
-                    final_state = garmin_history_state()
-                    final = 'Full Garmin history complete: {} activities reviewed; {} new rides imported. Original files untouched.'.format(
-                        final_state['reviewed'], final_state['imported'])
-                    garmin_history_write(active=0, completed=1, next_after=0, message=final)
-                    set_job(status='done', message=final, processed=final_state['reviewed'], added=final_state['imported'])
-                    with GARMIN_STATUS_LOCK:
-                        GARMIN_STATUS.update(running=False, authenticated=True, message=final,
-                                             added=final_state['imported'], checked=final_state['reviewed'])
-                    with GARMIN_SCHEDULE_LOCK:
-                        GARMIN_LAST_ATTEMPT_MONO = time.monotonic()
-                    if added_session:
-                        start_heat_warmup()
-                    return
-                 
                 if GARMIN_HISTORY_REQUEST_DELAY_SECONDS:
                     time.sleep(GARMIN_HISTORY_REQUEST_DELAY_SECONDS)
         except Exception as exc:
@@ -2680,7 +2680,7 @@ def garmin_personal_loop():
     while True:
         delay = 15
         try:
-            if garmin_personal_key():
+            if garmin_personal_key() and provider_auto_sync_enabled('garmin'):
                 with STATE_LOCK:
                     occupied = JOB.get('status') == 'running'
                 if not occupied and not GARMIN_SYNC_LOCK.locked():
@@ -3094,25 +3094,38 @@ def load_garmin_recent_count():
     return garmin_recent_count()
 
 
+def provider_auto_sync_enabled(provider):
+    """Persistent per-account scheduler preference; missing means legacy enabled."""
+    if provider not in ('garmin', 'strava'):
+        raise ValueError('Unknown sync provider')
+    with db_connect() as con:
+        record=con.execute('SELECT value FROM app_settings WHERE key=?', (provider+'_auto_sync_enabled',)).fetchone()
+    return record is None or record[0] != '0'
+
+
 def statistics_preferences():
     with db_connect() as con:
-        rows=dict(con.execute("SELECT key,value FROM app_settings WHERE key IN ('filter_speed_anomalies','filter_speed_smart','advanced_data','speed_threshold_mph','garmin_sync_minutes','garmin_recent_count','strava_sync_minutes','strava_recent_count')"))
+        rows=dict(con.execute("SELECT key,value FROM app_settings WHERE key IN ('filter_speed_anomalies','filter_speed_smart','advanced_data','speed_threshold_mph','garmin_sync_minutes','garmin_recent_count','strava_sync_minutes','strava_recent_count','garmin_auto_sync_enabled','strava_auto_sync_enabled')"))
     return {'filter_speed_anomalies':rows.get('filter_speed_anomalies')=='1',
             'filter_speed_smart':rows.get('filter_speed_smart')=='1',
             'advanced_data':rows.get('advanced_data')=='1',
             'speed_threshold_mph':speed_threshold_mph(rows),
             'garmin_sync_minutes':garmin_sync_minutes(rows),
             'garmin_recent_count':garmin_recent_count(rows),
+            'garmin_auto_sync_enabled':rows.get('garmin_auto_sync_enabled','1')!='0',
+            'strava_auto_sync_enabled':rows.get('strava_auto_sync_enabled','1')!='0',
             'strava_sync_minutes':strava_sync_interval(), 'strava_recent_count':strava_recent_count()}
 
 
 def store_all_settings(payload):
-    allowed={'appearance','filter_speed_anomalies','filter_speed_smart','advanced_data','display_units','watch_folder','speed_threshold_mph','garmin_sync_minutes','garmin_recent_count','strava_sync_minutes','strava_recent_count','activity_focus'}
-    mandatory=allowed-{'garmin_recent_count','strava_recent_count','activity_focus'}
+    allowed={'appearance','filter_speed_anomalies','filter_speed_smart','advanced_data','display_units','watch_folder','speed_threshold_mph','garmin_sync_minutes','garmin_recent_count','strava_sync_minutes','strava_recent_count','activity_focus','garmin_auto_sync_enabled','strava_auto_sync_enabled'}
+    mandatory=allowed-{'garmin_recent_count','strava_recent_count','activity_focus','garmin_auto_sync_enabled','strava_auto_sync_enabled'}
     if not isinstance(payload,dict) or not mandatory <= set(payload) or set(payload)-allowed:
         raise ValueError('Invalid settings fields')
     if type(payload['filter_speed_anomalies']) is not bool or type(payload['filter_speed_smart']) is not bool or type(payload['advanced_data']) is not bool:
         raise ValueError('Invalid statistics toggles')
+    for name in ('garmin_auto_sync_enabled','strava_auto_sync_enabled'):
+        if name in payload and type(payload[name]) is not bool:raise ValueError('Invalid automatic sync toggle')
     activity_focus=payload.get('activity_focus',load_activity_focus())
     if activity_focus not in ('cycling','foot','all') or type(activity_focus) is not str:raise ValueError('Invalid activity focus')
     appearance=normalize_appearance(payload['appearance'])
@@ -3145,9 +3158,12 @@ def store_all_settings(payload):
         con.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES ('garmin_recent_count',?)",(str(garmin_count),))
         con.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES ('strava_sync_minutes',?)",(str(strava_interval),))
         con.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES ('strava_recent_count',?)",(str(recent_count),))
+        for name in ('garmin_auto_sync_enabled','strava_auto_sync_enabled'):
+            if name in payload:
+                con.execute('INSERT OR REPLACE INTO app_settings(key,value) VALUES (?,?)',(name,'1' if payload[name] else '0'))
         for name in ('filter_speed_anomalies','filter_speed_smart','advanced_data'):
             con.execute('INSERT OR REPLACE INTO app_settings(key,value) VALUES (?,?)',(name,'1' if payload[name] else '0'))
-    return {'appearance':appearance,**{k:payload[k] for k in ('filter_speed_anomalies','filter_speed_smart','advanced_data')},'speed_threshold_mph':threshold,'garmin_sync_minutes':interval,'garmin_recent_count':garmin_count,'strava_sync_minutes':strava_interval,'strava_recent_count':recent_count,'display_units':payload['display_units'],'watch_folder':watch_folder,'activity_focus':activity_focus}
+    return {'appearance':appearance,**{k:payload[k] for k in ('filter_speed_anomalies','filter_speed_smart','advanced_data')},'speed_threshold_mph':threshold,'garmin_sync_minutes':interval,'garmin_recent_count':garmin_count,'garmin_auto_sync_enabled':provider_auto_sync_enabled('garmin'),'strava_auto_sync_enabled':provider_auto_sync_enabled('strava'),'strava_sync_minutes':strava_interval,'strava_recent_count':recent_count,'display_units':payload['display_units'],'watch_folder':watch_folder,'activity_focus':activity_focus}
 
 
  
@@ -3235,6 +3251,7 @@ def strava_status():
         status['message'] = 'Strava disconnected. A fresh connection needs a new sign-in in the dedicated browser window.'
     elif state['connected'] and status['message'].startswith('Not connected.'):
         status['message'] = 'Strava browser session saved on this computer. Login will be checked on the next sync; reconnect only if prompted.'
+    status['auto_sync_enabled'] = provider_auto_sync_enabled('strava')
     status['sync_interval_minutes'] = strava_sync_interval()
     status['recent_count'] = strava_recent_count()
     status['method'] = 'Unofficial Strava website GPX export (no developer API)'
@@ -3783,7 +3800,7 @@ def strava_first_sync_after_connect():
      
      
     time.sleep(2)
-    if not STRAVA_STOP.is_set() and strava_connected():
+    if not STRAVA_STOP.is_set() and strava_connected() and provider_auto_sync_enabled('strava'):
         strava_sync_job()
 
 
@@ -3922,7 +3939,7 @@ def strava_sync_due(now=None):
 def strava_sync_loop():
     while True:
         try:
-            if strava_connected() and strava_sync_due() and not STRAVA_SYNC_LOCK.locked():
+            if provider_auto_sync_enabled('strava') and strava_connected() and strava_sync_due() and not STRAVA_SYNC_LOCK.locked():
                 with STATE_LOCK:busy=JOB.get('status')=='running'
                 if not busy:strava_sync_job()
         except Exception as exc:
@@ -5234,7 +5251,7 @@ def export_gpx(handler, params):
 
 
 PAGE = r'''<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>LibreHeatmaps</title>
+<html lang="en-US"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>LibreHeatmaps</title>
 <style>
 *{box-sizing:border-box}body{margin:0;overflow:hidden}button,input,select{font:inherit}button{cursor:pointer}select,input[type=date],input[type=search],#settingsDialog input[type=number]{padding:9px;border:1px solid #174C75;color:#E5EBE4;border-radius:9px;min-width:0}input[type=range]{width:100%;accent-color:#E5EBE4}label{display:flex;align-items:center;gap:8px}small,.muted{color:#9cadc2}h1{margin:0}h2{margin:0 0 10px}header{border-bottom:1px solid #174C75;display:flex;align-items:center;justify-content:space-between}header .brand{display:flex;align-items:center}.workspace{display:flex}aside{flex:none;overflow-y:auto;border-right:1px solid #174C75}section{border-bottom:1px solid #174C75}.field{display:flex;flex-direction:column;gap:7px;margin-top:12px}.field label{justify-content:space-between;font-weight:600;font-size:12px;color:#E5EBE4}.field .range{display:flex;gap:12px;align-items:center}.field output{font-variant-numeric:tabular-nums;color:#E5EBE4;min-width:40px;text-align:right}.row{display:flex;gap:8px}.row>*{flex:1;min-width:0}.primary{font-weight:700}.subtle{background:transparent}.full{width:100%;margin-top:12px}.status{font-size:12px;color:#a8b9cb;line-height:1.5;margin-top:9px;white-space:pre-wrap;overflow-wrap:anywhere}.status.error{color:#ff9d9d}.stats{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:10px}.stat{background:#092B49;border:1px solid #174C75;padding:12px;border-radius:10px}.stat strong{display:block;font-size:20px;color:#fafafa;margin-bottom:4px}.stat span{color:#A6C0CF;font-size:11px}.toggle{justify-content:space-between;padding:8px 0;color:#d6e1ee}.toggle input{accent-color:#E5EBE4}.foot{line-height:1.5;font-size:11px;color:#A6C0CF}main{flex:1;min-width:0;position:relative;overflow:hidden;background:#092B49}#tiles{position:absolute;inset:0;overflow:hidden}#tiles img{position:absolute;left:0;top:0;width:256px;height:256px;user-select:none;pointer-events:none}#overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}#interaction{position:absolute;inset:0;cursor:grab;touch-action:none}#interaction:active{cursor:grabbing}.maptop{position:absolute;top:17px;left:18px;pointer-events:none;background:#092B49de;color:white}.maptop span{display:block}.tools{position:absolute;display:flex;flex-direction:column}.tools button{font-size:19px}.attribution{position:absolute;bottom:10px;right:12px;padding:5px 8px;border-radius:5px;font-size:11px;background:#092B49e0;color:#e0e8ef}.attribution a{color:#E5EBE4}.legend{position:absolute;bottom:16px;left:16px;background:#092B49d9;border-radius:11px;border:1px solid #174C75}.legend .bar{border-radius:9px;margin:8px 0}.empty{position:absolute;inset:0;display:flex;justify-content:center;align-items:center;pointer-events:none}.empty .panel{background:#092B49ea;color:#E5EBE4;border:1px solid #174C75;border-radius:16px;padding:28px 30px;text-align:center;max-width:460px;box-shadow:0 15px 40px #082C4B55}.empty strong{font-size:20px;display:block;margin-bottom:9px}.empty span{line-height:1.6;color:#E5EBE4}.hidden{display:none!important}#file{display:none}#busy{position:absolute;bottom:20px;left:50%;transform:translateX(-50%);background:#092B49;border:1px solid #174C75;color:#eee;border-radius:9px;padding:11px 15px;z-index:5}#dateRange{font-size:11px;color:#A6C0CF;margin-top:4px}@media(max-width:750px){.workspace{min-height:calc(100vh - 64px)}aside{border-right:0;border-bottom:1px solid #293749}}
 
@@ -7524,6 +7541,7 @@ dialog#ridePreviewDialog{background:#FAF0CA!important;color:#0D3B66!important;bo
 #statsDialog .insights-main .v121-compare-trend-head select{background:#FFFDF7!important;color:#0D3B66!important}
 
 
+
 </style><style id="settings-design-styles">
 
 #settingsDialog{background:#F8F0D5!important;color:#0D3B66!important;border:1px solid #C8B97E!important;border-radius:19px!important;width:min(1080px,96vw)!important;max-width:1080px!important;box-shadow:0 30px 90px #071F37A8!important}
@@ -7716,7 +7734,7 @@ body>header .brand{transform:none!important}
 #statsDialog .record-metric[style*="background-color: rgb(13, 59, 102)"]{color:#FFFDF7!important}
  
 </style>
-<style id="journey-quality-styles">
+<style id="lh-ui-quality-styles">
  
 body>header .brand,body>header .brand .logo{border:0!important;border-radius:0!important;clip-path:none!important;background:transparent!important;box-shadow:none!important;transform:none!important;filter:none!important;perspective:none!important}
 body>header .brand::before,body>header .brand::after{content:none!important;display:none!important}
@@ -7731,62 +7749,9 @@ body>header .brand-text{padding-left:1px!important}
 #statsDialog .lh-activity-action>.lh-activity-3d:focus-visible,#statsDialog .lh-activity-action>.lh-activity-flyover:focus-visible{outline:2px solid #F4D35E!important;outline-offset:2px!important}
 #statsDialog .lh-activity-action>.ride-list-item{padding-right:168px!important}
  
-.lh-journey-entry{background:linear-gradient(135deg,#103E64,#184E73)!important;color:#FFFDF7!important;border:1px solid #7293A6!important;border-radius:14px!important;padding:14px!important;box-shadow:0 5px 0 #092947!important}
-.lh-journey-entry .lh-journey-head{display:flex;align-items:center;gap:11px}
-.lh-journey-entry .lh-journey-head strong{display:block;font-size:17px;color:#FFFDF7!important}
-.lh-journey-entry .lh-journey-head small{display:block;font-size:12px;color:#D7E5E9!important}
-#lhJourneyDescription{font-size:12px;line-height:1.45;color:#EDF2F4!important;margin:10px 0!important}
-aside section.lh-journey-entry>button{display:flex;justify-content:space-between;align-items:center;width:100%;background:#F4D35E!important;color:#0D3B66!important;font-weight:800!important;border:1px solid #C59E33!important;border-radius:8px;padding:10px 12px}
-.lh-journey-symbol{font-size:30px;line-height:1;font-weight:800;color:#F4D35E;display:inline-grid;place-items:center;width:37px;height:37px;background:#224F72;border:1px solid #66899F;border-radius:8px;transform:skewY(-9deg)}
-#lhJourneySpace[hidden],#lhJourneyEmpty[hidden]{display:none!important}
-#lhJourneySpace{position:absolute;inset:0;z-index:25;display:grid;grid-template-rows:auto minmax(0,1fr) auto;padding:18px;gap:12px;background:radial-gradient(ellipse at 64% 28%,#225174 0%,#0E3452 45%,#082842 100%);color:#FFFDF7;overflow:hidden}
-#lhJourneySpace .lh-journey-bar{display:flex;align-items:center;justify-content:space-between;gap:16px;min-width:0}
-#lhJourneySpace .lh-journey-title{display:flex;align-items:center;gap:12px;min-width:0}
-#lhJourneySpace .lh-journey-title small{display:block;color:#F4D35E;font-weight:850;font-size:10px;letter-spacing:.15em}
-#lhJourneySpace h2{font-size:25px;line-height:1.1;margin:2px 0 3px;color:#FFFDF7}
-#lhJourneySpace .lh-journey-title p{margin:0;color:#DDE9F0;font-size:12px}
-#lhJourneyExit,#lhJourneyReset{background:#F4D35E!important;color:#0D3B66!important;border:1px solid #E5BB3C!important;padding:9px 12px;border-radius:8px;font-weight:800;white-space:nowrap}
-#lhJourneySpace .lh-journey-stage{position:relative;min-height:0;border:1px solid #6788A1;border-radius:14px;overflow:hidden;background:#092C48;box-shadow:inset 0 0 50px #071B33,0 6px 22px #071D2F5A}
-#lhJourneyCanvas{width:100%;height:100%;display:block;touch-action:none;cursor:grab}
-#lhJourneyCanvas:active{cursor:grabbing}
-#lhJourneySpace .lh-journey-hint{position:absolute;left:14px;top:12px;background:#092947e8;color:#FFFDF7;font-size:11px;border-radius:6px;padding:6px 9px;pointer-events:none}
-#lhJourneySpace .lh-journey-empty{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:420px;text-align:center;padding:18px 26px;color:#0D3B66;background:#FAF0CA;border:1px solid #D8BC69;border-radius:12px;font-size:14px}
-#lhJourneySpace .lh-journey-console{display:flex;justify-content:space-between;gap:14px;align-items:center;min-width:0;background:#FAF0CA;color:#0D3B66;border:1px solid #C2B48D;border-radius:12px;padding:11px 15px}
-#lhJourneySpace .lh-journey-legend{flex:1;min-width:160px;display:grid;gap:4px}
-#lhJourneySpace .lh-journey-legend strong{font-size:13px;color:#0D3B66}
-#lhJourneySpace .lh-journey-legend span{font-size:11px;color:#35556B}
-#lhJourneySpace .lh-journey-gradient{height:6px;border-radius:10px;max-width:290px;background:linear-gradient(90deg,#3CA5C4,#6CC3BC,#F4D35E,#FFCB7E)}
-#lhJourneySpace .lh-journey-controls{display:flex;align-items:center;justify-content:flex-end;gap:7px;flex-wrap:wrap}
-#lhJourneySpace .lh-journey-controls button{background:#0D3B66;color:#FFFDF7;border:1px solid #1B5379;border-radius:7px;padding:8px 10px;font-size:12px;font-weight:750}
-#lhJourneySpace .lh-journey-controls button[aria-pressed=true]{background:#F4D35E!important;color:#0D3B66!important;border-color:#B18A27}
-#lhJourneySpace .lh-journey-controls label{display:flex;gap:6px;align-items:center;color:#0D3B66;font-size:12px;font-weight:750}
-#lhJourneySpace .lh-journey-controls input{width:100px;accent-color:#0D3B66}
-#lhJourneySpace button:focus-visible,#lhJourneyCanvas:focus-visible{outline:2px solid #F4D35E!important;outline-offset:2px!important}
-@media(max-width:1100px){#lhJourneySpace .lh-journey-console{flex-direction:column;align-items:stretch}#lhJourneySpace .lh-journey-controls{justify-content:flex-start}#lhJourneySpace{padding:10px}}
-@media(prefers-reduced-motion:reduce){#lhJourneySpace *{transition:none!important;animation:none!important}}
 
 
-#lhJourneySpace .lh-journey-stage{isolation:isolate;border:1px solid #6F99AE;box-shadow:inset 0 1px 0 #C9E5EB66,inset 0 0 52px #021528a8,0 8px 0 #06243D,0 15px 32px #041525b0!important}
-#lhJourneySpace .lh-journey-hint{z-index:3;border:1px solid #648CA2;background:#092947ea;font-size:12px!important}
-#lhJourneySpace .lh-journey-compass{z-index:5;position:absolute;right:17px;top:15px;display:flex;flex-direction:column;align-items:center;gap:2px;padding:9px 9px 10px!important;min-width:112px;min-height:154px;background:linear-gradient(155deg,#1B5075,#092947)!important;border:1px solid #8BB2C3!important;border-radius:13px!important;color:#FFFDF7!important;box-shadow:inset 0 1px 0 #ffffff33,0 5px 0 #051F38,0 12px 21px #03152699!important;cursor:pointer;transform:none!important}
-#lhJourneySpace .lh-journey-compass:hover{background:linear-gradient(155deg,#245F84,#0C3658)!important;box-shadow:inset 0 1px 0 #ffffff65,0 7px 0 #051F38,0 14px 23px #031526aa!important;transform:translateY(-2px)!important}
-#lhJourneySpace .lh-journey-compass:active{transform:translateY(1px)!important;box-shadow:inset 0 2px 5px #031526bb,0 2px 0 #051F38!important}
-#lhJourneySpace .lh-compass-heading{font-size:9px;font-weight:900;letter-spacing:.11em;color:#F4D35E!important;white-space:nowrap}
-#lhJourneySpace .lh-compass-bearing{font-size:13px;font-weight:850;color:#FFFDF7!important;font-variant-numeric:tabular-nums;white-space:nowrap}
-#lhJourneySpace .lh-compass-reset{font-size:9px;color:#E4EFF2!important;white-space:nowrap}
-#lhJourneyCompassDial{transform-box:view-box;transform-origin:45px 45px;transition:transform .12s linear}
-#lhJourneySpace .lh-journey-inspector{position:absolute;bottom:14px;left:14px;z-index:4;max-width:min(330px,calc(100% - 160px));border:1px solid #658BA4;border-left:3px solid #F4D35E;border-radius:9px;padding:10px 12px;display:grid;gap:3px;pointer-events:none;background:#082842e9;box-shadow:0 7px 24px #0515229c}
-#lhJourneySpace .lh-journey-inspector .lh-inspector-kicker{color:#F4D35E!important;font-size:9px;font-weight:850;letter-spacing:.12em}
-#lhJourneySpace .lh-journey-inspector strong{font-size:14px;color:#FFFDF7!important}
-#lhJourneySpace .lh-journey-inspector span:last-child{font-size:11px;line-height:1.4;color:#D5E8EE!important}
-#lhJourneySpace .lh-journey-legend{gap:4px!important}
-#lhJourneySpace .lh-journey-gradient{height:9px!important;max-width:360px!important;border:1px solid #9EA9AC;box-shadow:inset 0 1px 3px #09294758,0 2px 0 #B8A36A75}
-#lhJourneySpace .lh-journey-key-labels{display:flex;justify-content:space-between;max-width:360px;gap:12px}
-#lhJourneySpace .lh-journey-key-labels span{font-size:10px!important;color:#35556B!important;font-weight:750}
-#lhJourneySpace .lh-journey-palette-name{color:#0D3B66!important;font-weight:750;font-size:11px!important}
-#lhJourneySpace .lh-journey-console{border:1px solid #D7BF7B!important;box-shadow:0 5px 0 #A8A18B70,0 13px 25px #081E3455!important}
-#lhJourneySpace .lh-journey-controls button{border-bottom:3px solid #06243D!important;box-shadow:inset 0 1px 0 #ffffff44!important}
-#lhJourneySpace .lh-journey-controls button:hover{transform:translateY(-1px);filter:brightness(1.09)}
+
  
 
 body>header .brand{background:linear-gradient(142deg,#205278 0%,#0D3B66 57%,#092F53 100%)!important;border-right:1px solid #4B7896!important;border-bottom:3px solid #071F37!important;box-shadow:inset 0 1px 0 #ffffff2b,inset 5px 0 0 #F4D35E4d,0 5px 14px #0921354d!important;transform:none!important;position:relative!important}
@@ -7798,8 +7763,7 @@ body>header .brand-credit{font-size:11px!important;color:#ECF1F2!important}
 .terrain-rail .lh-nav-entry>button svg{filter:drop-shadow(1px 2px 0 #04233e80);transform:translateZ(8px);transition:transform .16s ease!important}
 .terrain-rail .lh-nav-entry>button:hover svg{transform:translateZ(12px) translateY(-1px)!important}
 .terrain-rail .lh-nav-entry>button.lh-quicknav-active{box-shadow:inset 0 1px 0 #fff3bd,0 3px 0 #BA9429,0 8px 17px #041c2f88!important;border-bottom-color:#BE992C!important}
-@media(max-height:690px){#lhJourneySpace .lh-journey-compass{min-height:130px;right:10px;top:8px;padding:5px!important}#lhJourneySpace .lh-journey-compass svg{width:59px;height:59px}}
-@media(prefers-reduced-motion:reduce){#lhJourneyCompassDial,#lhJourneySpace .lh-journey-compass,.terrain-rail .lh-nav-entry>button svg{transition:none!important}}
+@media(prefers-reduced-motion:reduce){.terrain-rail .lh-nav-entry>button svg{transition:none!important}}
 
 
 #statsDialog .insights-main{--lh-readable-ink:#0D3B66;--lh-readable-muted:#35556B;--lh-readable-paper:#FFFDF7}
@@ -7890,20 +7854,14 @@ body>header .brand .logo{width:55px!important;height:60px!important;min-width:55
 body>header .brand-text h1{font-size:21px!important;letter-spacing:-.045em!important;text-shadow:0 1px 0 #042946}
 body>header .brand-credit{background:none!important;border:0!important;padding:0!important;box-shadow:none!important}
 .workspace>aside .lh-workspace-title::after{content:none!important;display:none!important}
-#lhJourneySpace .lh-journey-controls #lhJourneyDetail{background:#E8EFE9!important;color:#0D3B66!important;border:1px solid #92AABD!important;
   min-width:65px;font-size:12px!important}
-#lhJourneySpace .lh-journey-controls #lhJourneyDetail[aria-pressed="true"]{background:#F4D35E!important;color:#0D3B66!important;border-color:#BE982D!important}
-#lhJourneySpace .lh-journey-console{background:linear-gradient(#FFF8DE,#FAF0CA)!important}
-#lhJourneySpace .lh-journey-hint{font-size:12px!important;line-height:1.4}
  
-#lhJourneySpace .lh-journey-stage{background:#0A2B48!important}
-#lhJourneySpace .lh-journey-inspector{border-left:3px solid #F4D35E!important}
  
 
 .terrain-rail .lh-nav-entry>button{border-radius:12px!important;transition:transform .14s ease,box-shadow .14s ease,background .14s ease!important}
 .terrain-rail .lh-nav-entry>button:hover{transform:translateY(-2px)!important;box-shadow:inset 0 1px 0 #ffffff4D,0 5px 0 #061F36,0 10px 16px #06172888!important}
 .terrain-rail .lh-nav-entry>button:active{transform:translateY(1px)!important;box-shadow:inset 0 2px 5px #031B30AA,0 1px 0 #061F36!important}
-.terrain-rail .lh-nav-entry>button:focus-visible,#lhJourneyDetail:focus-visible{outline:3px solid #F4D35E!important;outline-offset:2px!important}
+.terrain-rail .lh-nav-entry>button:focus-visible{outline:3px solid #F4D35E!important;outline-offset:2px!important}
 @media(prefers-reduced-motion:reduce){.terrain-rail .lh-nav-entry>button{transition:none!important;transform:none!important}}
 
 
@@ -8209,7 +8167,7 @@ body>header .header-actions{flex:0 1 auto!important;min-width:0!important;flex-w
 
 #statsDialog .lh-dash-card.lh-dash-drag-target{border-color:#D5AC4B!important;outline:2px solid #E7CA82;outline-offset:2px}
 
-.terrain-rail .lh-quicknav button#lhNavOverview{min-height:58px!important}
+@media(max-width:900px){.terrain-rail .lh-quicknav button#lhNavOverview{min-height:58px!important}}
 @media(max-width:760px){.terrain-rail .lh-quicknav{grid-template-columns:repeat(6,minmax(0,1fr))!important;gap:4px!important}
  .terrain-rail .lh-quicknav button{padding:5px 2px!important}}
 #statsDialog .stats-tabs{overflow-y:auto!important;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#658CA4 transparent}
@@ -8639,6 +8597,354 @@ body>header .header-actions{flex:0 1 auto!important;min-width:0!important;flex-w
 #settingsDialog .settings-section .settings-subdetails.settings-danger #clearActivities:hover{background:#87241F!important}
 #settingsDialog .settings-section .settings-subdetails.settings-danger #clearActivities:focus-visible{outline:2px solid #A93029!important;outline-offset:3px}
 </style>
+<style id="lh-v133-tactile-ui">
+
+:root{--lh-ui-rim:#99bfc9;--lh-ui-ledge:#b5cdc9;--lh-ui-ink:#0d3b66;--lh-ui-gold:#f4d35e;--lh-ui-ease:cubic-bezier(.2,.75,.25,1)}
+.terrain-rail{background:linear-gradient(90deg,#092c4b 0%,#103d61 38%,#11436b 71%,#082842 100%)!important;box-shadow:inset -2px 0 #76a1b535,inset 2px 0 #ecf8ff0b!important}
+.terrain-rail .lh-nav-entry>button{position:relative!important;isolation:isolate!important;background:linear-gradient(158deg,#245b80,#133d60 72%,#0d304e)!important;border-color:#557f9a!important;box-shadow:inset 0 1px #ffffff45,inset 1px 0 #ffffff17,0 3px 0 #071e33,0 7px 12px #03192e78!important;transition:transform .17s var(--lh-ui-ease),box-shadow .17s var(--lh-ui-ease),border-color .17s!important}
+.terrain-rail .lh-nav-entry>button::before{content:"";position:absolute;z-index:-1;inset:1px 2px auto;height:38%;border-radius:inherit;background:linear-gradient(#ffffff17,transparent);pointer-events:none}
+.terrain-rail .lh-nav-entry>button.lh-quicknav-active{background:linear-gradient(153deg,#fff2af 0%,#f4d35e 57%,#ddb64b 100%)!important;border-color:#ffe19a!important;box-shadow:inset 0 1px #fffce8,inset 1px 0 #fff9c8,0 3px 0 #926d1b,0 9px 16px #041d35a1!important}
+.terrain-rail .lh-nav-entry>button.lh-quicknav-active::after{content:"";position:absolute;top:6px;right:6px;width:4px;height:4px;background:#81591a;border-radius:50%;box-shadow:0 0 0 2px #fff4bc}
+#statsDialog .insights-topbar,#lhCalendarWorkspace .lh-cal-pagebar{background-image:radial-gradient(ellipse 40% 220% at 100% 0%,#34779b44,transparent 80%),linear-gradient(112deg,#0d3b66 0%,#103d62 63%,#0a3154 100%)!important;box-shadow:inset 0 1px #ffffff20,inset 0 -1px #ebd3885c!important}
+#statsDialog .insights-topbar::after,#lhCalendarWorkspace .lh-cal-pagebar::after{content:"";position:absolute;right:108px;top:17%;width:142px;height:62%;background:repeating-linear-gradient(110deg,transparent 0 12px,#b0d5e112 13px,transparent 13px 19px);opacity:.11;mask-image:linear-gradient(90deg,transparent,#000 45%,transparent);pointer-events:none}
+#statsDialog .stats-story-heading{position:relative;padding-left:14px!important}
+#statsDialog .stats-story-heading::before{content:"";position:absolute;left:0;top:2px;width:4px;height:32px;max-height:70%;border-radius:3px;background:linear-gradient(180deg,#ffe17c,#d4a837 55%,#a7cad0);box-shadow:1px 1px 0 #0d3b661c}
+#statsDialog .stats-story-heading h4{letter-spacing:-.027em!important}
+#statsDialog .stats-story-kicker{letter-spacing:.13em!important}
+#statsDialog .insights-content-card,#statsDialog .analytics-card,#statsDialog .lh-overview-section .record-metric,#statsDialog #metricGrid .metric,#statsDialog #facts .record-metric,#statsDialog #milestones .record-metric{border-color:#a9c1c3!important;box-shadow:inset 0 1px 0 #fff,0 3px 0 #b6cdcb,0 11px 23px #0b35501b!important;transition:transform .2s var(--lh-ui-ease),box-shadow .2s var(--lh-ui-ease),border-color .2s!important}
+#statsDialog .lh-dash-card{border-color:#abc8c7!important;box-shadow:inset 0 1px #fff,0 4px 0 #b8cfcb,0 15px 23px #0b355020!important}
+#statsDialog .lh-dash-card.lh-dash-card-favorite{border-color:#e0bb62!important;box-shadow:inset 0 1px #fffbe9,0 4px 0 #d9be7d,0 15px 23px #0b355019!important}
+#statsDialog .stats-tabs button.lh-context-link{position:relative;isolation:isolate!important;background:linear-gradient(150deg,#255a80,#184669 68%,#113c5e)!important;box-shadow:inset 0 1px 0 #fff4,0 3px 0 #082841,0 7px 12px #021b3261!important}
+#statsDialog .stats-tabs button.lh-context-link::before{content:"";position:absolute;left:0;top:9px;bottom:9px;width:3px;border-radius:0 3px 3px 0;background:#91c6d3;opacity:.62;pointer-events:none}
+#statsDialog .stats-tabs button.lh-context-link[aria-current=location]{background:linear-gradient(148deg,#fff0a3,#f4d35e 70%,#dcae3c)!important;box-shadow:inset 0 1px #fff6d6,0 3px 0 #a58327,0 8px 14px #092b4850!important}
+#statsDialog .stats-tabs button.lh-context-link[aria-current=location]::before{background:#8c621a;opacity:1}
+#lhCalendarWorkspace .lh-cal-metric,#lhCalendarWorkspace .lh-cal-aside section,#lhCalendarWorkspace .lh-cal-layout>section{border-color:#b4cdc9!important;box-shadow:inset 0 1px 0 #fff,0 4px 0 #b9d0ca,0 15px 23px #0d3b6616!important}
+#lhCalendarWorkspace .lh-cal-days button:not([aria-pressed=true]){background-image:linear-gradient(148deg,#fffefd,#eef5f1)!important;border-color:#ccdcd7!important;box-shadow:inset 0 1px #fff,0 2px 0 #d7e1dd!important}
+#lhCalendarWorkspace .lh-cal-days button[aria-pressed=true]{box-shadow:inset 0 1px 0 #6892a9,0 3px 0 #b89d50,0 6px 14px #0d3b6629!important;outline:1px solid #f4d35e;outline-offset:0}
+#settingsDialog .settings-category{background:linear-gradient(149deg,#255b80,#194a71 72%,#123e61)!important;box-shadow:inset 0 1px #ffffff36,0 3px 0 #082742!important;transition:transform .18s var(--lh-ui-ease),box-shadow .18s var(--lh-ui-ease)!important}
+#settingsDialog .settings-category[aria-selected=true]{background:linear-gradient(149deg,#ffe8a0,#f4d35e 70%,#e2ba50)!important;box-shadow:inset 0 1px #fff9d6,0 3px 0 #ad8524!important}
+#settingsDialog .settings-section{box-shadow:inset 0 1px #fff,0 4px 0 #d4d1b9,0 12px 23px #0d3b6612!important}
+#statsDialog :is(button,select,input):focus-visible,#lhCalendarWorkspace :is(button,select,input):focus-visible,.terrain-rail button:focus-visible{outline:3px solid #c7952d!important;outline-offset:3px!important}
+@media(hover:hover) and (pointer:fine) and (prefers-reduced-motion:no-preference){
+ #statsDialog .insights-content-card:hover,#statsDialog .analytics-card:hover{transform:translateY(-2px);box-shadow:inset 0 1px #fff,0 6px 0 #b8cfca,0 19px 26px #0d3b6620!important}
+ #statsDialog .stats-tabs button.lh-context-link:hover:not([aria-current=location]){transform:translateY(-2px)!important;box-shadow:inset 0 1px #fff6,0 5px 0 #082841,0 13px 17px #021b3275!important}
+ #settingsDialog .settings-category:hover:not([aria-selected=true]){transform:translateY(-2px)!important;box-shadow:inset 0 1px #fff5,0 5px 0 #082742,0 12px 17px #041c3561!important}
+ #lhCalendarWorkspace .lh-cal-days button:hover:not([aria-pressed=true]){transform:translateY(-2px)!important;box-shadow:inset 0 1px #fff,0 4px 0 #ceded8,0 9px 15px #0d3b6616!important}
+}
+@media(max-width:880px){#statsDialog .insights-topbar::after,#lhCalendarWorkspace .lh-cal-pagebar::after{display:none}}
+@media(prefers-reduced-motion:reduce){.terrain-rail .lh-nav-entry>button,#statsDialog .stats-tabs button.lh-context-link,#statsDialog .lh-dash-card,#statsDialog .insights-content-card,#statsDialog .analytics-card,#settingsDialog .settings-category,#lhCalendarWorkspace .lh-cal-days button{animation:none!important;transition:none!important;transform:none!important}}
+
+@media (min-width:881px){
+ .terrain-rail .lh-nav-utilities{position:relative!important;isolation:isolate!important;padding:13px 4px 5px!important;gap:10px!important;border-top:1px solid #5E849C!important;box-shadow:inset 0 1px 0 #092D4B!important}
+ .terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit){position:relative!important;display:flex!important;flex-direction:column!important;align-items:center!important;justify-content:center!important;width:100%!important;min-width:0!important;min-height:54px!important;margin:0!important;gap:4px!important;padding:7px 2px 5px!important;border:1px solid #5D839C!important;border-bottom:3px solid #062339!important;border-radius:11px!important;background:linear-gradient(155deg,#23567C 0%,#174769 38%,#0B3153 100%)!important;color:#FFF9E9!important;-webkit-text-fill-color:#FFF9E9!important;box-shadow:inset 0 1px 0 #FFFFFF4F,inset 0 -1px 0 #061F3680,0 3px 0 #062238,0 7px 13px #041D3377!important;transform:translateY(0)!important;transform-origin:center center!important}
+ .terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit) svg{width:21px!important;height:21px!important;stroke:#F8F1DA!important;filter:drop-shadow(0 2px 1px #02182A88)!important}
+ .terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit) span{color:#FFF9E9!important;-webkit-text-fill-color:#FFF9E9!important;font-size:10px!important;font-weight:750!important;line-height:1.15!important;letter-spacing:.01em!important}
+ .terrain-rail .lh-nav-utilities>button#lhRailExit{background:linear-gradient(155deg,#184B70,#103C5E 48%,#092C4C)!important}
+ .terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit):focus-visible{outline:3px solid #F4D35E!important;outline-offset:2px!important}
+ .terrain-rail .lh-nav-utilities>button#lhRailSettings.lh-update-alert{border-color:#F4D35E!important;box-shadow:inset 0 1px 0 #FFF1AA55,0 3px 0 #876B1D,0 0 0 2px #F4D35E80!important}
+}
+@media (min-width:881px) and (hover:hover) and (prefers-reduced-motion:no-preference){
+ .terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit){transition:transform .17s cubic-bezier(.2,.8,.2,1),box-shadow .17s ease,border-color .17s ease,background .17s ease!important}
+ .terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit):hover{transform:translateY(-2px)!important;background:linear-gradient(150deg,#2B6389 0%,#1B5277 53%,#103B5E 100%)!important;border-color:#A6C4D6!important;box-shadow:inset 0 1px 0 #FFFFFF78,0 5px 0 #06243E,0 12px 18px #03182EAA!important}
+ .terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit):active{transform:translateY(1px)!important;box-shadow:inset 0 2px 6px #051C35A0,0 1px 0 #062239!important}
+ .terrain-rail .lh-nav-utilities>button#lhRailSettings.lh-update-alert:hover{border-color:#F4D35E!important;box-shadow:inset 0 1px 0 #FFFFFF70,0 5px 0 #876B1D,0 0 0 2px #F4D35E88,0 11px 18px #03182E88!important}
+}
+@media (prefers-reduced-motion:reduce){
+ .terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit),.terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit):hover,.terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit):active{transform:none!important;transition:none!important}
+}
+body>header .header-actions :is(#openSettings,#shutdown){box-shadow:inset 0 1px 0 #FFFFFF35,0 3px 0 #061F37,0 6px 11px #051C315E!important;transition:transform .16s ease,box-shadow .16s ease!important}
+@media(hover:hover) and (prefers-reduced-motion:no-preference){body>header .header-actions :is(#openSettings,#shutdown):hover{transform:translateY(-2px)!important;box-shadow:inset 0 1px 0 #FFFFFF66,0 5px 0 #061F37,0 11px 16px #051C3177!important}}
+@media(prefers-reduced-motion:reduce){body>header .header-actions :is(#openSettings,#shutdown){transition:none!important;transform:none!important}}
+
+
+
+.terrain-rail .lh-nav-entry>button.lh-quicknav-active::after{content:none!important;display:none!important;box-shadow:none!important}
+@media (min-width:881px){
+ .terrain-rail .lh-quicknav .lh-nav-entry>button:not(.lh-quicknav-active),
+ .terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit){
+  width:100%!important;height:50px!important;min-height:50px!important;max-height:50px!important;
+  box-sizing:border-box!important;border:1px solid #547D99!important;border-bottom:3px solid #062238!important;
+  border-radius:11px!important;padding:4px 2px!important;display:flex!important;flex-direction:column!important;
+  align-items:center!important;justify-content:center!important;gap:3px!important;margin:0!important;
+  background:linear-gradient(156deg,#25597D 0%,#17476C 46%,#103657 100%)!important;
+  color:#FFF9E9!important;-webkit-text-fill-color:#FFF9E9!important;
+  box-shadow:inset 0 1px 0 #FFFFFF51,inset 0 -1px 0 #061F3666,0 3px 0 #05243D,0 7px 12px #031B305C!important;
+  transform:none!important;transform-origin:center center!important;
+ }
+ .terrain-rail .lh-nav-utilities{padding:9px 5px 4px!important;gap:10px!important}
+ .terrain-rail .lh-quicknav .lh-nav-entry>button svg,
+ .terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit) svg{
+  width:19px!important;height:19px!important;flex:none!important;stroke:#F9F2DE!important;color:#F9F2DE!important;
+  filter:drop-shadow(0 1px 1px #041A2B77)!important;transform:none!important
+ }
+ .terrain-rail .lh-quicknav .lh-nav-entry>button:not(.lh-quicknav-active) span,
+ .terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit) span{
+  color:#FFF9E9!important;-webkit-text-fill-color:#FFF9E9!important;font-size:10px!important;
+  font-weight:750!important;line-height:1.08!important;letter-spacing:0!important
+ }
+ .terrain-rail .lh-nav-utilities>button#lhRailExit{background:linear-gradient(156deg,#25597D 0%,#17476C 46%,#103657 100%)!important}
+ .terrain-rail .lh-quicknav .lh-nav-entry>button:not(.lh-quicknav-active):hover,
+ .terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit):hover{
+  background:linear-gradient(157deg,#2F6B90,#1D5278 48%,#124268)!important;
+  border-color:#ACCAD7!important;transform:translateY(-2px)!important;
+  box-shadow:inset 0 1px 0 #FFFFFF7C,0 5px 0 #05243D,0 11px 19px #03182E8F!important
+ }
+ .terrain-rail .lh-quicknav .lh-nav-entry>button:active,
+ .terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit):active{
+  transform:translateY(1px)!important;box-shadow:inset 0 2px 6px #041E35A8,0 1px 0 #05243D!important
+ }
+ .terrain-rail .lh-nav-utilities>button#lhRailSettings.lh-update-alert{
+  border-color:#F4D35E!important;
+  box-shadow:inset 0 1px 0 #FFF1AA55,0 3px 0 #876B1D,0 0 0 2px #F4D35E80!important
+ }
+}
+.terrain-rail .lh-nav-entry>button.lh-quicknav-active{
+ background:linear-gradient(160deg,#FFF0AD,#F4D35E 69%,#DFB64D)!important;
+ border-bottom-color:#A67C29!important;
+ box-shadow:inset 0 2px 5px #74531240,0 2px 0 #A67C29,0 5px 9px #031B304F!important
+}
+
+.terrain-rail .lh-nav-entry>button,.terrain-rail .lh-nav-utilities>button{transform-origin:center center!important;will-change:auto;}
+.terrain-rail .lh-nav-entry>button.lh-quicknav-active{color:#0d3b66!important;-webkit-text-fill-color:#0d3b66!important;}
+.terrain-rail .lh-nav-entry>button.lh-quicknav-active :is(span,svg){color:#0d3b66!important;stroke:#0d3b66!important;-webkit-text-fill-color:#0d3b66!important;}
+.terrain-rail .lh-nav-entry>button.lh-quicknav-active::after{display:none!important;}
+@media (hover:hover) and (pointer:fine) and (prefers-reduced-motion:no-preference){
+ .terrain-rail .lh-nav-entry>button:hover,.terrain-rail .lh-nav-utilities>button:hover{transform:translateY(-2px)!important;border-color:#a5c9d5!important;box-shadow:inset 0 1px #ffffff80,0 5px 0 #071e33,0 12px 20px #03192e8e!important;}
+ .terrain-rail .lh-nav-entry>button.lh-quicknav-active:hover{box-shadow:inset 0 1px #fffce8,0 5px 0 #926d1b,0 12px 20px #041d3590!important;}
+ .terrain-rail .lh-nav-entry>button:active,.terrain-rail .lh-nav-utilities>button:active{transform:translateY(1px)!important;box-shadow:inset 0 2px 5px #061e3480,0 1px 0 #071e33!important;}
+}
+@media (prefers-reduced-motion:reduce){.terrain-rail .lh-nav-entry>button,.terrain-rail .lh-nav-utilities>button{transition:none!important;transform:none!important;}}
+
+
+
+@media (min-width:901px){
+ :root{
+   --lh-rail-width:86px!important;
+   --lh-panel-width:306px!important;
+   --lh-nav-square:clamp(24px,calc((100dvh - var(--lh-brand-height) - 14px) / 14.6),64px);
+   --lh-nav-spacing:max(0px,calc((100dvh - var(--lh-brand-height) - 14px - 13 * var(--lh-nav-square)) / 12));
+   --lh-nav-icon:clamp(10px,calc(var(--lh-nav-square) * .34),18px);
+   --lh-nav-type:clamp(5.7px,calc(var(--lh-nav-square) * .174),11px)
+ }
+ .workspace>.terrain-rail{
+   box-sizing:border-box!important;width:var(--lh-rail-width)!important;
+   min-width:var(--lh-rail-width)!important;max-width:var(--lh-rail-width)!important;
+   height:100dvh!important;min-height:0!important;max-height:100dvh!important;
+   padding:calc(var(--lh-brand-height) + 6px) 3px 8px!important;
+   display:flex!important;flex-direction:column!important;align-items:center!important;
+   justify-content:flex-start!important;gap:0!important;overflow:hidden!important
+ }
+ .terrain-rail .lh-quicknav{
+   box-sizing:border-box!important;flex:0 0 auto!important;min-height:0!important;
+   display:flex!important;flex-direction:column!important;align-items:center!important;
+   justify-content:flex-start!important;gap:var(--lh-nav-spacing)!important;
+   width:100%!important;max-width:100%!important;margin:0!important;padding:0!important;
+   overflow:visible!important;scrollbar-width:none!important
+ }
+ .terrain-rail .lh-quicknav .lh-nav-entry{
+   box-sizing:border-box!important;flex:0 0 var(--lh-nav-square)!important;
+   display:flex!important;align-items:stretch!important;justify-content:center!important;
+   width:var(--lh-nav-square)!important;min-width:var(--lh-nav-square)!important;
+   max-width:var(--lh-nav-square)!important;height:var(--lh-nav-square)!important;
+   min-height:var(--lh-nav-square)!important;max-height:var(--lh-nav-square)!important;
+   margin:0!important;padding:0!important
+ }
+ .terrain-rail .lh-nav-utilities{
+   box-sizing:border-box!important;flex:0 0 auto!important;
+   display:flex!important;flex-direction:column!important;align-items:center!important;
+   justify-content:flex-start!important;gap:var(--lh-nav-spacing)!important;
+   width:100%!important;max-width:100%!important;margin:var(--lh-nav-spacing) 0 0!important;
+   padding:0!important;border:0!important;box-shadow:none!important
+ }
+ .terrain-rail .lh-quicknav .lh-nav-entry>button,
+ .terrain-rail .lh-quicknav .lh-nav-entry>button:not(.lh-quicknav-active),
+ .terrain-rail .lh-quicknav .lh-nav-entry>button.lh-quicknav-active,
+ .terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit){
+   box-sizing:border-box!important;display:flex!important;flex-direction:column!important;
+   align-items:center!important;justify-content:center!important;text-align:center!important;
+   flex:0 0 var(--lh-nav-square)!important;width:var(--lh-nav-square)!important;
+   min-width:var(--lh-nav-square)!important;max-width:var(--lh-nav-square)!important;
+   height:var(--lh-nav-square)!important;min-height:var(--lh-nav-square)!important;
+   max-height:var(--lh-nav-square)!important;aspect-ratio:1!important;
+   gap:1px!important;padding:2px 1px!important;margin:0!important;border-radius:8px!important
+ }
+ .terrain-rail .lh-quicknav .lh-nav-entry>button svg,
+ .terrain-rail .lh-quicknav .lh-nav-entry>button:not(.lh-quicknav-active) svg,
+ .terrain-rail .lh-quicknav .lh-nav-entry>button.lh-quicknav-active svg,
+ .terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit) svg{
+   display:block!important;box-sizing:border-box!important;flex:0 0 var(--lh-nav-icon)!important;
+   width:var(--lh-nav-icon)!important;height:var(--lh-nav-icon)!important;margin:0!important
+ }
+ .terrain-rail .lh-quicknav .lh-nav-entry>button span,
+ .terrain-rail .lh-quicknav .lh-nav-entry>button:not(.lh-quicknav-active) span,
+ .terrain-rail .lh-quicknav .lh-nav-entry>button.lh-quicknav-active span,
+ .terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit) span{
+   display:block!important;flex:0 1 auto!important;max-width:100%!important;min-width:0!important;
+   width:auto!important;font-size:var(--lh-nav-type)!important;
+   line-height:1.08!important;font-weight:770!important;letter-spacing:-.012em!important;
+   text-align:center!important;white-space:normal!important;overflow-wrap:normal!important;
+   word-break:normal!important;text-wrap:balance!important
+ }
+}
+
+@media (min-width:901px){
+ .terrain-rail .lh-quicknav .lh-nav-entry>button,
+ .terrain-rail .lh-quicknav .lh-nav-entry>button:not(.lh-quicknav-active),
+ .terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit){
+   border:1px solid #6E94AC!important;
+   border-bottom:1px solid #6E94AC!important;
+   background:linear-gradient(180deg,#24597e 0%,#17496d 100%)!important;
+   box-shadow:inset 0 1px 0 #ffffff2e,0 2px 7px #031b3040!important;
+ }
+ .terrain-rail .lh-quicknav .lh-nav-entry>button svg,
+ .terrain-rail .lh-nav-utilities>button:is(#lhRailSettings,#lhRailExit) svg{
+   filter:none!important;
+ }
+ .terrain-rail .lh-nav-entry>button.lh-quicknav-active{
+   background:linear-gradient(180deg,#FFF2B8 0%,#F4D35E 72%,#E7C24F 100%)!important;
+   border:1px solid #E4C060!important;
+   border-bottom:1px solid #E4C060!important;
+   box-shadow:inset 0 1px 0 #fff9dc,0 2px 7px #7e65231f!important;
+ }
+ .terrain-rail .lh-nav-entry>button.lh-quicknav-active :is(span,svg){
+   color:#0D3B66!important;stroke:#0D3B66!important;-webkit-text-fill-color:#0D3B66!important;
+ }
+}
+@media (min-width:901px) and (hover:hover) and (pointer:fine) and (prefers-reduced-motion:no-preference){
+ .terrain-rail .lh-nav-entry>button:hover,
+ .terrain-rail .lh-nav-utilities>button:hover{
+   transform:translateY(-1px)!important;
+   border-color:#A8C5D6!important;
+   box-shadow:inset 0 1px 0 #ffffff4a,0 4px 10px #03192e45!important;
+ }
+ .terrain-rail .lh-nav-entry>button.lh-quicknav-active:hover{
+   box-shadow:inset 0 1px 0 #fffce8,0 4px 10px #7e65232b!important;
+ }
+ .terrain-rail .lh-nav-entry>button:active,
+ .terrain-rail .lh-nav-utilities>button:active{
+   transform:translateY(0)!important;
+   box-shadow:inset 0 2px 5px #05203842,0 1px 3px #03192e30!important;
+ }
+}
+
+.workspace>aside .lh-filter-panel .field>label,
+.workspace>aside .lh-filter-panel .field label,
+.workspace>aside .lh-filter-panel #dateRange,
+.workspace>aside .lh-filter-panel .lh-panel-heading h2,
+.workspace>aside .lh-filter-panel .muted{color:#0D3B66!important;-webkit-text-fill-color:#0D3B66!important}
+.workspace>aside .lh-filter-panel #dateRange{font-size:12px!important;line-height:1.4!important;font-weight:650!important}
+.workspace>aside .lh-filter-panel input[type=date]{background:#FFFDF7!important;color:#0D3B66!important;
+ -webkit-text-fill-color:#0D3B66!important;border:1px solid #A6B8BD!important;color-scheme:light!important}
+.workspace>aside .lh-filter-panel input[type=date]::-webkit-datetime-edit,
+.workspace>aside .lh-filter-panel input[type=date]::-webkit-calendar-picker-indicator{color:#0D3B66!important;opacity:1!important}
+.workspace>aside .lh-filter-panel .field>label{font-weight:730!important}
+.lh-garmin-recent-note{font-size:12px!important;color:#254e68!important;line-height:1.42!important;
+ margin:8px 2px!important}
+.lh-garmin-recent-note button{border:0!important;background:transparent!important;color:#0D3B66!important;
+ padding:0!important;min-height:0!important;display:inline!important;text-decoration:underline!important;
+ font-size:inherit!important;font-weight:800!important;line-height:inherit!important;box-shadow:none!important}
+.lh-garmin-recent-note button:focus-visible{outline:2px solid #0D3B66!important;outline-offset:2px!important}
+
+@media (min-width:901px) {
+ body>header .brand .logo{
+   box-sizing:border-box!important;width:80px!important;height:80px!important;
+   min-width:80px!important;max-width:80px!important;flex:0 0 80px!important;
+   object-fit:contain!important;margin:0!important;filter:none!important
+ }
+ body>header .brand{gap:10px!important}
+}
+
+#map .lh-time-lens:not(.collapsed){
+ box-sizing:border-box!important;
+ left:50%!important;right:auto!important;bottom:60px!important;
+ transform:translateX(-50%)!important;
+ width:max-content!important;max-width:calc(100% - 32px)!important;
+ padding:8px 10px!important;margin:0!important;border-radius:11px!important
+}
+#map .lh-time-lens .lh-time-top{
+ display:flex!important;align-items:center!important;justify-content:flex-start!important;
+ min-width:0!important;gap:9px!important;min-height:32px!important;
+ white-space:nowrap!important
+}
+#map .lh-time-lens .lh-time-top>strong{
+ font-size:12px!important;line-height:1.15!important;font-weight:800!important;letter-spacing:0!important;
+ flex:none!important;margin:0!important
+}
+#map .lh-time-lens .lh-time-body{
+ display:flex!important;flex-wrap:nowrap!important;align-items:center!important;
+ min-width:0!important;gap:9px!important;margin:0!important
+}
+#map .lh-time-lens .lh-time-period{display:flex!important;align-items:center!important;gap:4px!important}
+#map .lh-time-lens .lh-time-period label,#map .lh-time-lens .lh-time-mode{
+ font-size:12px!important;line-height:1.2!important;font-weight:750!important;
+ color:#0D3B66!important;white-space:nowrap!important;margin:0!important
+}
+#map .lh-time-lens .lh-time-mode{display:flex!important;gap:5px!important;align-items:center!important}
+#map .lh-time-lens .lh-time-top button,#map .lh-time-lens .lh-time-top select{
+ box-sizing:border-box!important;height:32px!important;min-height:32px!important;max-height:32px!important;
+ border-radius:7px!important;font-size:12px!important;line-height:1.1!important;font-weight:750!important;
+ margin:0!important;vertical-align:middle!important
+}
+#map .lh-time-lens .lh-time-period button{
+ flex:0 0 28px!important;width:28px!important;min-width:28px!important;
+ padding:2px 4px!important;font-size:18px!important
+}
+#map .lh-time-lens .lh-time-period #timeLensYearSelect{width:75px!important;min-width:75px!important}
+#map .lh-time-lens .lh-time-period #timeLensMonth{width:113px!important;min-width:113px!important}
+#map .lh-time-lens .lh-time-mode select{width:119px!important;min-width:119px!important;max-width:119px!important}
+#map .lh-time-lens .lh-time-actions{gap:5px!important}
+#map .lh-time-lens .lh-time-actions button{min-width:39px!important;padding:4px 8px!important}
+#map .lh-time-lens #timeLensMore,#map .lh-time-lens #timeLensCollapse{
+ min-width:55px!important;padding:4px 8px!important;font-weight:750!important;flex:none!important
+}
+#map .lh-time-lens.collapsed{bottom:55px!important;right:14px!important}
+
+@media(min-width:881px) and (max-width:1800px){
+ main#map .legend{bottom:140px!important}
+}
+
+@media(max-width:1450px){
+ #map .lh-time-lens:not(.collapsed){left:50%!important;right:auto!important}
+ #map .lh-time-lens:not(.collapsed) .lh-time-top{
+   justify-content:flex-start!important;overflow-x:auto!important;scrollbar-width:thin!important
+ }
+}
+@media(max-width:880px){
+ #map .lh-time-lens:not(.collapsed){bottom:68px!important;left:50%!important;right:auto!important;max-width:calc(100% - 20px)!important}
+ #map .lh-time-lens:not(.collapsed) .lh-time-top{overflow-x:auto!important;scrollbar-width:thin!important}
+ #map .lh-time-lens.collapsed{bottom:60px!important}
+ main#map .legend{bottom:147px!important}
+}
+@media(prefers-reduced-motion:reduce){
+ .terrain-rail .lh-nav-entry>button,.terrain-rail .lh-nav-utilities>button{transition:none!important;transform:none!important}
+}
+
+#map .lh-time-lens:not(.collapsed){bottom:6px!important}
+#map .lh-time-lens.collapsed{bottom:6px!important}
+main#map .attribution{top:auto!important;bottom:8px!important;right:10px!important}
+
+@media(min-width:1540px) and (max-width:1800px){
+ main#map .attribution{font-size:10px!important;line-height:1.2!important;
+   padding:2px 4px!important;white-space:nowrap!important}
+}
+@media(max-width:1539px){
+ main#map .attribution{bottom:65px!important}
+ #map:has(#timeLensDetail:not([hidden])) .attribution{bottom:107px!important}
+}
+
+#map:has(#timeLens.collapsed) .attribution{bottom:56px!important}
+
+@media(max-width:550px){
+ main#map .attribution,
+ #map:has(#timeLensDetail:not([hidden])) .attribution,
+ #map:has(#timeLens.collapsed) .attribution{
+   top:177px!important;bottom:auto!important
+ }
+}
+
+
+</style>
+
 </head>
 <body><header><div class="brand"><img class="logo" src="/logo.png" alt="LibreHeatmaps route heatmap"><div class="brand-text"><div class="brand-title-row"><h1>LibreHeatmaps</h1></div><small class="lh-brand-slogan">Free, open-source GPS heatmaps. Your data stays local. Your history stays yours.</small><span class="brand-credit">In collaboration with <a href="https://trailsidecycles.com/" target="_blank" rel="noopener noreferrer">Trailside Cycles</a></span></div></div><div class="header-actions"><button class="primary stats-header" id="statsTop">Activity statistics</button><button id="headerSources" title="Preferred source for each activity measurement" type="button">Data sources</button><button id="openSettings" title="Adjust appearance and manage your local activity data">Settings</button><button id="shutdown" title="Stop the local application">Exit app</button></div></header>
 <svg width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute;overflow:hidden;pointer-events:none" xmlns="http://www.w3.org/2000/svg"><defs><filter id="lh-bike-tint" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB"><feFlood id="bikeTintFlood" flood-color="#54dc96" result="bike-color"/><feComposite in="bike-color" in2="SourceAlpha" operator="in"/></filter></defs></svg>
@@ -8658,8 +8964,8 @@ body>header .header-actions{flex:0 1 auto!important;min-width:0!important;flex-w
 </nav><div class="lh-nav-utilities"><button type="button" id="lhRailSettings" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M4.9 4.9l2.1 2.1m10 10 2.1 2.1M2 12h3m14 0h3M4.9 19.1 7 17m10-10 2.1-2.1"/></svg><span>Settings</span></button><button type="button" id="lhRailExit" title="Exit LibreHeatmaps" aria-label="Exit LibreHeatmaps"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v10M5.1 5.1a9 9 0 1 0 13.8 0"/></svg><span>Exit</span></button></div></div><aside>
 <div class="lh-workspace-title"><span class="lh-eyebrow">MAP CONTROLS</span><h2>Explore routes</h2><p>Filter, import, and explore your recorded activities.</p></div>
 
-<section class="lh-journey-entry" aria-labelledby="lhJourneyEntryTitle"><div class="lh-journey-head"><span class="lh-journey-symbol" aria-hidden="true">▱</span><div><strong id="lhJourneyEntryTitle">Journey Space</strong><small>3D travel-frequency landscape</small></div></div><p id="lhJourneyDescription">Lift your recorded journeys into a spatial view. Height shows how often roads are traveled.</p><button id="lhJourneyEnter" type="button">Explore in 3D <span aria-hidden="true">↗</span></button></section>
-<section class="lh-import-panel"><div class="lh-panel-heading"><span class="lh-panel-icon" aria-hidden="true">↥</span><h2>Import activities</h2></div><div class="muted">Import your complete Strava or Garmin account ZIP without extraction, or choose activities.csv or individual FIT, GPX, TCX, KML, KMZ, GeoJSON, GPS and coordinate CSV tracks. You can also drag and drop files anywhere onto this window.</div><button class="primary full" id="import">Import GPS files or account ZIP</button><input id="file" type="file" accept=".zip,.csv,.fit,.fit.gz,.gpx,.gpx.gz,.tcx,.tcx.gz,.kml,.kml.gz,.kmz,.geojson,.geojson.gz,.gps" multiple><div class="status" id="importStatus">Your activities remain on your computer. No uploads to external services.</div><div id="garminHomeProgress" class="garmin-home-progress" role="status" aria-live="polite" hidden><strong>Garmin full-history import</strong><span id="garminHomeDetails">Waiting for Garmin Connect…</span><small id="garminHomeHeatStatus">Updating the heatmap after every 50 new rides</small></div><div class="stats"><div class="stat"><strong id="activityCount">0</strong><span>Activities</span></div><div class="stat"><strong id="pointCount">0</strong><span>Route points</span></div></div></section>
+
+<section class="lh-import-panel"><div class="lh-panel-heading"><span class="lh-panel-icon" aria-hidden="true">↥</span><h2>Import activities</h2></div><div class="muted">Import your complete Strava or Garmin account ZIP without extraction, or choose activities.csv or individual FIT, GPX, TCX, KML, KMZ, GeoJSON, GPS and coordinate CSV tracks. You can also drag and drop files anywhere onto this window.</div><button class="primary full" id="import">Import GPS files or account ZIP</button><input id="file" type="file" accept=".zip,.csv,.fit,.fit.gz,.gpx,.gpx.gz,.tcx,.tcx.gz,.kml,.kml.gz,.kmz,.geojson,.geojson.gz,.gps" multiple><div class="status" id="importStatus">Your activities remain on your computer. No uploads to external services.</div><p class="lh-garmin-recent-note" id="garminRecentHint" hidden>Garmin automatic sync checks a recent activity window, not your full account history. For older rides, open <button type="button" id="garminHistoryShortcut">Import full Garmin history in Settings</button>.</p><div id="garminHomeProgress" class="garmin-home-progress" role="status" aria-live="polite" hidden><strong>Garmin full-history import</strong><span id="garminHomeDetails">Waiting for Garmin Connect…</span><small id="garminHomeHeatStatus">Updating the heatmap after every 50 new rides</small></div><div class="stats"><div class="stat"><strong id="activityCount">0</strong><span>Activities</span></div><div class="stat"><strong id="pointCount">0</strong><span>Route points</span></div></div></section>
 <section class="lh-map-panel"><div class="lh-panel-heading"><span class="lh-panel-icon" aria-hidden="true">◈</span><h2>Map layers</h2></div><label class="toggle" for="onlineTiles">Online map tiles <input id="onlineTiles" type="checkbox" checked></label><div class="muted privacy-notice" id="tileNotice">Online basemaps load map tiles from third-party providers. Your Strava files and statistics stay local.</div><div class="row"><button data-map="dark" class="primary">Dark</button><button data-map="light">Light</button><button data-map="satellite">Satellite</button></div><label class="toggle">Show all routes <input type="checkbox" id="routes" checked></label><label class="toggle">Heatmap layer <input type="checkbox" id="heat" checked></label><div class="field"><label>Route definition <output id="definitionValue">78%</output></label><input type="range" id="definition" min="15" max="100" value="78"></div><div class="field"><label>Glow radius <output id="radiusValue">5 px</output></label><input type="range" id="radius" min="2" max="24" value="5"></div><div class="field"><label>Intensity <output id="intensityValue">120%</output></label><input type="range" id="intensity" min="10" max="200" value="120"></div><div class="field"><label>Transparency <output id="opacityValue">84%</output></label><input type="range" id="opacity" min="10" max="100" value="84"></div></section>
 <section class="activity-focus-panel"><div class="lh-panel-heading"><span class="lh-panel-icon" aria-hidden="true">◇</span><h2>Activity focus</h2></div><div class="field"><label for="activityFocus">Show activities for</label><select id="activityFocus"><option value="cycling">Cycling · default</option><option value="foot">Running &amp; walking</option><option value="all">All GPS activities</option></select></div><p id="activityFocusNote" class="muted">Cycling-first view. Nothing is removed from your library.</p></section>
 <section class="bike-panel"><div class="bike-panel-heading"><h2>Cycle paths</h2><label class="toggle" for="bikeRoutes"><span>Show</span><input id="bikeRoutes" type="checkbox" checked></label></div>
@@ -8685,7 +8991,7 @@ body>header .header-actions{flex:0 1 auto!important;min-width:0!important;flex-w
 </div>
 <div id="placePin" class="lh-place-pin" hidden aria-hidden="true"></div>
 <section id="placeInspector" class="lh-place-inspector" aria-label="Place visits inspector" hidden><div class="lh-place-heading"><div><span class="lh-place-kicker">PLACE LENS</span><h2>Nearby activities</h2><span id="placeCoordinates" class="lh-place-coordinates">Click a point on the map</span></div><button id="placeClose" type="button">Close</button></div><p id="placeHint">Select any point on your heatmap to discover recorded visits.</p><label for="placeRadius">Search nearby <select id="placeRadius"><option value="100">100 metres</option><option value="250" selected>250 metres</option><option value="500">500 metres</option><option value="1000">1 kilometre</option></select></label><div id="placeResults" aria-live="polite"></div></section>
-<div class="legend">LESS TRAVELED · MORE TRAVELED<div class="bar" id="legendBar"></div><span id="legendLabel">Purple → red → orange → white</span><label class="legend-select" for="legendPalette"><span>Heat colors</span><select id="legendPalette" aria-label="Heatmap color scale"><option value="classic">Classic glow</option><option value="ember">Ember</option><option value="violet">Violet</option><option value="ocean">Ocean</option><option value="forest">Forest</option></select></label></div><div class="attribution" id="attribution"><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">© OpenStreetMap contributors</a></div><div class="empty" id="empty"><div class="panel"><strong>Explore everywhere you’ve been</strong><span>Import a Strava or Garmin account ZIP, or GPS tracks, to see your routes on an interactive heatmap. No GIS tools or Python packages required.</span></div></div><section id="lhJourneySpace" class="lh-journey-space" hidden aria-labelledby="lhJourneyTitle"><div class="lh-journey-bar"><div class="lh-journey-title"><span class="lh-journey-symbol" aria-hidden="true">▱</span><div><small>SPATIAL EXPLORATION</small><h2 id="lhJourneyTitle">Journey Space</h2><p>The geography of where you've traveled—raised by recorded visit frequency.</p></div></div><button type="button" id="lhJourneyExit">Return to heatmap</button></div><div class="lh-journey-stage"><canvas id="lhJourneyCanvas" tabindex="0" role="img" aria-label="A spatial view of recorded routes, with height representing visit frequency. Drag to rotate, Shift-drag to pan, scroll to zoom."></canvas><div class="lh-journey-hint">Drag to orbit · Shift+drag to pan · Scroll to zoom</div><button type="button" id="lhJourneyCompass" class="lh-journey-compass" title="Align Journey Space north up" aria-label="Compass rose — align north up"><span class="lh-compass-heading">NORTH / BEARING</span><svg viewBox="0 0 90 90" width="77" height="77" aria-hidden="true" focusable="false"><circle cx="45" cy="45" r="39" fill="#092947" stroke="#89B1C1" stroke-width="1.5"/><circle cx="45" cy="45" r="33" fill="none" stroke="#527D97" stroke-width=".8" stroke-dasharray="2 3"/><g stroke="#D8EBEF" stroke-width="1.5"><path d="M45 6v9 M45 75v9 M6 45h9 M75 45h9"/></g><g id="lhJourneyCompassDial"><path d="M45 17 L36 48 L45 43Z" fill="#F4D35E" stroke="#FFF6D8" stroke-width="1"/><path d="M45 17 L54 48 L45 43Z" fill="#FFCB7E"/><path d="M45 74 L36 43 L45 49Z" fill="#6BB6CA"/><path d="M45 74 L54 43 L45 49Z" fill="#367D9D"/><circle cx="45" cy="45" r="5" fill="#FAF0CA" stroke="#0D3B66" stroke-width="1.5"/><g font-family="system-ui,sans-serif" font-size="11" font-weight="900" text-anchor="middle" fill="#FFFDF7"><text x="45" y="12" fill="#F4D35E">N</text><text x="82" y="49">E</text><text x="45" y="88">S</text><text x="8" y="49">W</text></g></g></svg><span class="lh-compass-bearing" id="lhJourneyBearing">037° NE</span><span class="lh-compass-reset">Click · North up</span></button><div class="lh-journey-inspector" id="lhJourneyInspector" role="status" aria-live="polite"><span class="lh-inspector-kicker">SPATIAL KEY</span><strong id="lhJourneyInspectCount">Select a route segment</strong><span id="lhJourneyInspectMessage">Height and color both represent recorded visits. Click a raised route to inspect its passage count.</span></div><div class="lh-journey-empty" id="lhJourneyEmpty" hidden>No matching GPS routes at this map location. Pan the 2D heatmap or change the filters, then return to Journey Space.</div></div><div class="lh-journey-console"><div class="lh-journey-legend"><strong>Recorded travel frequency</strong><span>Higher structures = more visits, not altitude</span><div class="lh-journey-gradient" aria-hidden="true"></div><div class="lh-journey-key-labels"><span>Fewer visits</span><span>More visits</span></div><span id="lhJourneyPaletteName" class="lh-journey-palette-name">Heatmap palette · Classic glow</span><span id="lhJourneySummary" role="status">Waiting for local route data…</span></div><div class="lh-journey-controls"><button type="button" id="lhJourneyLeft" aria-label="Rotate left">◀</button><button type="button" id="lhJourneyTop" aria-pressed="false">Top</button><button type="button" id="lhJourneyOrbit" aria-pressed="true">3D</button><button type="button" id="lhJourneyRight" aria-label="Rotate right">▶</button><label>Depth <input id="lhJourneyHeight" type="range" min="0.3" max="2.5" step="0.1" value="1.3"></label><label for="lhJourneySupport">Ground fill <input id="lhJourneySupport" aria-label="Opacity of color below the raised trails" type="range" min="0" max="1" step="0.05" value="0.25"><output id="lhJourneySupportValue" for="lhJourneySupport">25%</output></label><button type="button" id="lhJourneyDetail" aria-pressed="false" title="Switch between clean route lines and detailed elevation walls">Details</button><button type="button" id="lhJourneyReset">Reset view</button></div></div></section><div id="busy" class="hidden">Loading map data…</div></main><section id="lhCalendarWorkspace" hidden aria-labelledby="lhCalHeading">
+<div class="legend">LESS TRAVELED · MORE TRAVELED<div class="bar" id="legendBar"></div><span id="legendLabel">Purple → red → orange → white</span><label class="legend-select" for="legendPalette"><span>Heat colors</span><select id="legendPalette" aria-label="Heatmap color scale"><option value="classic">Classic glow</option><option value="ember">Ember</option><option value="violet">Violet</option><option value="ocean">Ocean</option><option value="forest">Forest</option></select></label></div><div class="attribution" id="attribution"><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">© OpenStreetMap contributors</a></div><div class="empty" id="empty"><div class="panel"><strong>Explore everywhere you’ve been</strong><span>Import a Strava or Garmin account ZIP, or GPS tracks, to see your routes on an interactive heatmap. No GIS tools or Python packages required.</span></div></div><div id="busy" class="hidden">Loading map data…</div></main><section id="lhCalendarWorkspace" hidden aria-labelledby="lhCalHeading">
  <div class="lh-cal-pagebar"><div class="lh-cal-pagebar-copy"><h2 id="lhCalHeading">Activity calendar</h2><p>Every recorded ride has its place in your story</p></div><button id="lhCalBack" type="button" aria-label="Close activity calendar"><svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><path d="M5 5 L19 19 M19 5 L5 19" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span>Close</span></button></div>
  <div class="lh-cal-shell">
   <div class="lh-cal-top"><div><div class="lh-cal-eyebrow">Your rides · through time</div><h2>Explore your riding history</h2><p>Find the days you rode, explore a whole year, and open an actual GPS journey. Calculated privately from your local activity library.</p></div>
@@ -8885,7 +9191,7 @@ body>header .header-actions{flex:0 1 auto!important;min-width:0!important;flex-w
   </div>
  </div>
 </dialog>
-<dialog id="sourceReviewDialog" class="lh-source-dialog" aria-labelledby="sourceReviewTitle"><div class="dialog-head"><div><h2 id="sourceReviewTitle">Data source priorities</h2><p class="muted">Choose your preferred source for each measurement. One setting applies across your library and future imports.</p></div><button id="closeSourceReview" type="button">Close</button></div><div id="sourceReviewList" class="lh-source-review-list"></div><div id="sourceReviewStatus" role="status" aria-live="polite" class="muted"></div></dialog><dialog id="activityEditDialog" class="v122-review-dialog" aria-labelledby="editActivityTitle"><div class="dialog-head"><div><h2 id="editActivityTitle">Edit activity details</h2><p class="muted">Local corrections to names, gear and summary measurements. Raw FIT, GPX and TCX files are not changed.</p></div><button type="button" id="closeActivityEdit">Close</button></div><form id="activityEditForm"><div class="v122-edit-fields"><label>Name<input id="editRideName" maxlength="300" required></label><label>Activity type<input id="editRideSport" maxlength="80" required></label><label>Date<input id="editRideDate" type="date"></label><label>Known bike / gear<select id="editRideBikeSelect"><option value="">Choose from your library or enter a name</option></select></label><label>Bike / gear name<input id="editRideBike" maxlength="160" placeholder="e.g. Road bike"></label><label>Gear ID (optional)<input id="editRideGearId" maxlength="120"></label><label>Summary distance (km)<input id="editRideDistance" type="number" min="0" max="20000" step="any" placeholder="Not recorded"></label><label>Moving time (minutes)<input id="editRideMoving" type="number" min="0" max="1666666" step="any" placeholder="Not recorded"></label><label>Elapsed time (minutes)<input id="editRideElapsed" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Average speed (km/h)<input id="editRideAvgSpeed" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Maximum speed (km/h)<input id="editRideMaxSpeed" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Climbing (m)<input id="editRideElevation" type="number" min="0" max="1000000" step="any" placeholder="Not recorded"></label><label>Average heart rate (bpm)<input id="editRideHeartRate" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Average power (W)<input id="editRidePower" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Average cadence (rpm)<input id="editRideCadence" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Calories (kcal)<input id="editRideCalories" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Device average temperature (°C)<input id="editRideTemp" type="number" step="any" placeholder="Not recorded"></label><label>Device maximum temperature (°C)<input id="editRideMaxTemp" type="number" step="any" placeholder="Not recorded"></label><label>Weather temperature (°C)<input id="editRideWeatherTemp" type="number" step="any" placeholder="Not recorded"></label><label>Wind speed (km/h)<input id="editRideWind" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Wind gust (km/h)<input id="editRideGust" type="number" min="0" step="any" placeholder="Not recorded"></label></div><section class="v122-speed-review"><div><strong>Review speed estimates</strong><p class="muted">Calculate an average from corrected distance and moving time; inspect GPS samples, elevation changes and similar routes before accepting a possible maximum speed. Recorded telemetry is never rewritten.</p></div><button type="button" id="reviewSpeedEstimate">Analyze speeds</button><div id="speedEstimateStatus" role="status" aria-live="polite"></div><button type="button" id="useSpeedEstimate" hidden>Fill suggested speed fields</button></section><p class="muted">Summary corrections affect library statistics. They do not rewrite the GPS positions, timestamps, device telemetry, or original source files. Original values are kept for restoring.</p><div class="v122-edit-actions"><button id="restoreActivityEdit" type="button" disabled>Restore original details</button><button id="saveActivityEdit" class="primary" type="submit">Save activity</button></div><div id="activityEditStatus" class="muted" role="status" aria-live="polite"></div></form></dialog><dialog id="routeRepairDialog" class="v122-review-dialog" aria-labelledby="routeRepairTitle"><div class="dialog-head"><div><h2 id="routeRepairTitle">Experimental GPS spike repair</h2><p class="muted">Review a proposed route change before applying. No automatic route edits.</p></div><button type="button" id="closeRouteRepair">Close</button></div><p id="routeRepairStatus" role="status" aria-live="polite">Checking GPS track and timestamped samples…</p><canvas id="routeRepairCanvas" width="900" height="270" role="img" aria-label="Comparison of original GPS route in pink and proposed GPS route in green"></canvas><div class="v122-repair-legend"><span>● Original track</span><span>● Proposed track</span></div><div id="routeRepairSummary" class="muted"></div><div id="routeRepairCandidates" class="v122-repair-candidates"></div><div class="v122-edit-actions"><button id="restoreRouteRepair" type="button" hidden>Restore original GPS route</button><button id="applyRouteRepair" type="button" class="primary" disabled>Apply selected repairs</button></div><p class="muted">This conservative detector requires timestamped GPS measurements and proposes only isolated, implausibly fast excursions. Genuine out-and-back routes and larger GPS errors may require manual source-data correction. The original coordinates and telemetry are retained in your local database for restoration; source FIT files are never changed.</p></dialog><dialog id="flyoverDialog" aria-labelledby="flyoverTitle"><div class="flyover-shell"><div class="flyover-top"><div class="flyover-heading"><h2 id="flyoverTitle">3D Flyover</h2><p id="flyoverSubline">Activity replay</p></div><div id="flyoverTerrainBadge" role="status" aria-live="polite">Loading 3D scene…</div><button type="button" id="flyoverClose" aria-label="Close 3D flyover">Back to preview</button></div><div id="flyoverViewport" aria-label="Interactive 3D terrain with a recorded GPS route"></div><div class="flyover-controls"><div class="flyover-actions"><button type="button" id="flyoverPlay" disabled>Play flyover</button><button type="button" id="flyoverFollow" aria-pressed="true">Following rider</button><label>Playback speed <select id="flyoverSpeedControl" aria-label="Flyover playback speed"><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label><label>Surface <select id="flyoverSurface" aria-label="Flyover terrain surface"><option value="relief" selected>3D scenery + satellite</option><option value="satellite">Flat satellite · reference</option></select></label><label>Terrain relief <select id="flyoverRelief" aria-label="Flyover terrain relief"><option value="1">Natural · 1×</option><option value="2.6" selected>Enhanced · 2.6×</option></select></label><label>Camera <select id="flyoverCameraMode" aria-label="Flyover camera view"><option value="scenic" selected>Cinematic · aerial</option><option value="closer">Closer · rider</option></select></label></div><input id="flyoverProgress" type="range" min="0" max="1000" step="1" value="0" disabled aria-label="Scrub 3D activity replay"><div class="flyover-times"><span>Start</span><span id="flyoverPercent">0%</span><span>Finish</span></div><div class="flyover-metrics"><div><span>Distance along route</span><strong id="flyoverDistance">—</strong></div><div><span id="flyoverClockLabel">Recording time</span><strong id="flyoverClock">—</strong></div><div><span>Speed</span><strong id="flyoverSpeed">—</strong></div><div><span>Elevation</span><strong id="flyoverElevation">—</strong></div><div><span>Heart rate</span><strong id="flyoverHeart">—</strong></div><div><span>Cadence</span><strong id="flyoverCadence">—</strong></div><div><span>Power</span><strong id="flyoverPower">—</strong></div><div><span>Temperature</span><strong id="flyoverTemp">—</strong></div></div><p class="flyover-disclosure">Flyover loads MapLibre, satellite imagery, elevation tiles and optional OpenStreetMap-based 3D building tiles on demand. Providers can see your IP address and viewed map area; your activity library is not uploaded.</p><div id="flyoverStatus" role="status" aria-live="polite"></div></div></div></dialog><dialog id="welcomeDialog" aria-labelledby="welcomeTitle"><div class="welcome-icon" aria-hidden="true">✦</div><h2 id="welcomeTitle">Welcome to LibreHeatmaps</h2><p>Your own GPS heatmaps and activity history, on your computer. Get started by importing a complete Strava or Garmin account ZIP (no extraction needed) or individual FIT, GPX, or TCX tracks.</p><div class="welcome-steps"><strong>Have a Strava account?</strong><span>Strava → Settings → My Account → Download My Account → Get Started. Select the entire downloaded ZIP here when it arrives—do not extract it or select the activity files individually.</span><strong>Have a Garmin account?</strong><span>Select your complete Garmin account export ZIP as downloaded. LibreHeatmaps also reads FIT tracks stored inside its nested ZIP files.</span></div><p class="welcome-privacy">Your GPS data stays on this device. Online map backgrounds request map tiles from external providers.</p><div class="welcome-actions"><button id="welcomeLater" type="button">Explore first</button><button id="welcomeImport" type="button" class="primary">Import my GPS data</button></div></dialog><dialog id="settingsDialog"><div class="dialog-head"><div class="settings-dialog-brand"><img alt="" aria-hidden="true" height="44" src="/logo.png" width="44"/><div><h2>Settings</h2><div class="muted">Customize the map and manage locally stored activity data</div></div></div><button aria-label="Close settings" class="settings-close" id="closeSettings" title="Close settings" type="button">×</button></div><div class="settings-layout"><nav class="settings-nav" id="settingsCategories" role="tablist" aria-label="Settings sections" aria-orientation="vertical"><div class="settings-nav-caption">PREFERENCES</div><button class="settings-category" type="button" id="settingsTab-appearance" data-settings-category="appearance" role="tab" aria-controls="settingsPanel-appearance" aria-selected="true" tabindex="0"><strong>Appearance</strong><small>Map & display</small></button><button class="settings-category" type="button" id="settingsTab-imports" data-settings-category="imports" role="tab" aria-controls="settingsPanel-imports" aria-selected="false" tabindex="-1"><strong>Imports & connections</strong><small>Files, Garmin & Strava</small></button><button class="settings-category" type="button" id="settingsTab-insights" data-settings-category="insights" role="tab" aria-controls="settingsPanel-insights" aria-selected="false" tabindex="-1"><strong>Insights</strong><small>Statistics & insights</small></button><button class="settings-category" type="button" id="settingsTab-library" data-settings-category="library" role="tab" aria-controls="settingsPanel-library" aria-selected="false" tabindex="-1"><strong>Library & backups</strong><small>Local library & backups</small></button><button class="settings-category" type="button" id="settingsTab-updates" data-settings-category="updates" role="tab" aria-controls="settingsPanel-updates" aria-selected="false" tabindex="-1"><strong>Updates</strong><small>Software updates</small></button><div class="lh-about-rail-separator" aria-hidden="true"></div><button class="settings-category lh-about-tab" type="button" id="settingsTab-about" data-settings-category="about" role="tab" aria-controls="settingsPanel-about" aria-selected="false" tabindex="-1"><strong>About LibreHeatmaps</strong><small>Our story & values</small></button></nav><div class="settings-panels" id="settingsPanels"><div class="settings-panel" id="settingsPanel-appearance" role="tabpanel" aria-labelledby="settingsTab-appearance" data-settings-panel="appearance"><div class="settings-panel-head"><p class="settings-kicker">Map & display</p><h2>Appearance</h2><p>Choose units, map backgrounds and heatmap colors</p></div><section class="settings-section"><h2>Appearance</h2><div class="field"><label for="settingsActivityFocus">Activity focus</label><select id="settingsActivityFocus"><option value="cycling">Cycling · default</option><option value="foot">Running &amp; walking</option><option value="all">All GPS activities</option></select><small>Switch between cycling, running/walking and all activities. This changes visible data and terminology, never original files. Also available in the sidebar.</small></div><div class="field"><label for="settingsUnits">Display units</label><select id="settingsUnits"><option value="mi">Miles, mph, feet and °F</option><option value="km">Kilometers, km/h, meters and °C</option></select></div><div class="field"><label for="palette">Heat color scale</label><select id="palette"><option value="classic">Purple → red → orange → white</option><option value="ember">Ember · red → orange → gold</option><option value="violet">Violet · purple → magenta → white</option><option value="ocean">Ocean · blue → cyan → white</option><option value="forest">Forest · teal → lime → yellow</option></select><div aria-label="Selected heat scale preview" class="palette-preview" id="palettePreview" role="img"></div><div class="palette-ends"><span>Less traveled</span><span>More traveled</span></div></div><div class="field"><label for="defaultMap">Default map background</label><select id="defaultMap"><option value="dark">Dark</option><option value="light">Light</option><option value="satellite">Satellite</option></select></div><p class="muted settings-note">Changes can be previewed immediately and saved to your local data folder. Close without saving to discard them. Online map tiles can be disabled in Map view at any time.</p><button id="resetAppearance">Restore appearance defaults</button></section></div><div class="settings-panel" id="settingsPanel-imports" role="tabpanel" aria-labelledby="settingsTab-imports" data-settings-panel="imports" hidden><div class="settings-panel-head"><p class="settings-kicker">Files & connected accounts</p><h2>Imports & connections</h2><p>Automatic file imports, Garmin and Strava GPX</p></div><section class="settings-section" id="fileImportSettings"><h2>File imports</h2><p class="muted settings-note">Use the top-left Import button or drag-and-drop for manual files. Automatic imports and account connections are optional.</p><div class="settings-watch"><h3>Your automatic import folder</h3><p class="muted settings-note">Choose any existing local or network folder. New FIT, GPX, TCX, KML, KMZ, GeoJSON, coordinate CSV and recognized .gps files import on startup and about every 15 seconds while open. Nothing is moved or deleted; subfolders are not scanned. Leave blank to disable.</p><label for="watchFolder">Watched activity folder</label><input autocomplete="off" id="watchFolder" placeholder="Leave blank to turn automatic import off" spellcheck="false" type="text"/><div class="settings-actions"><div><small id="watchStatus" role="status">Automatic import is off.</small></div><button id="watchBrowse" type="button">Choose folder…</button><button id="watchRescan" type="button">Scan now</button></div></div><div class="settings-watch garmin-cloud-panel"><h3>Garmin wireless activity sync</h3><p class="muted settings-note">Wirelessly import original FIT recordings through Garmin Connect using your Personal API key. Checks run at startup, on your chosen timer, or with Sync now. If you select a watched folder, downloaded originals can also be saved there. Garmin Connect—not your PC—receives the Edge's Wi-Fi uploads.</p><p class="muted settings-note"><a href="https://connect.garmin.com/" rel="noopener noreferrer" target="_blank">Open Garmin Connect to create a Personal API key</a> · <a href="https://developer.garmin.com/gc-developer-program/personal/personal-faq/" rel="noopener noreferrer" target="_blank">Garmin's setup instructions</a></p><label for="garminPersonalKey">Personal API key (only needed when connecting or replacing it)</label><input autocomplete="new-password" id="garminPersonalKey" placeholder="Paste your personal Garmin API key" spellcheck="false" type="password"/><div class="settings-actions"><div><small aria-live="polite" id="garminPersonalStatus" role="status">Wireless sync is not connected.</small></div><button id="garminPersonalConnect" type="button">Connect Garmin</button><button id="garminPersonalSync" type="button">Sync now</button><button id="garminPersonalDisconnect" type="button">Disconnect</button></div><div class="settings-actions"><div><strong>Import complete Garmin history</strong><small>For older rides beyond your chosen recent-activity limit. Reviews 50 activities per batch, waits between batches, and resumes after restarting LibreHeatmaps. Original recordings and saved settings are preserved.</small><small id="garminHistoryStatus" role="status" aria-live="polite">Not started</small></div><button id="garminHistoryStart" type="button">Import full history</button><button id="garminHistoryPause" type="button" disabled>Pause</button></div><div class="field"><label for="garminSyncPreset">Automatic Garmin sync interval</label><select id="garminSyncPreset"><option value="15">Every 15 minutes</option><option value="30">Every 30 minutes</option><option selected="" value="60">Every hour · default</option><option value="120">Every 2 hours</option><option value="240">Every 4 hours</option><option value="custom">Custom interval…</option></select><label for="garminSyncCustom" hidden="" id="garminSyncCustomLabel">Custom interval (minutes, 15–1440)</label><input hidden="" id="garminSyncCustom" max="1440" min="15" step="1" type="number" value="60"/><small>Checks on startup, at this interval, and on demand. Save settings to apply.</small></div><div class="field"><label for="garminRecentCount">Recent Garmin activities to check (1–100)</label><input id="garminRecentCount" type="number" min="1" max="100" step="1" value="25" inputmode="numeric"/><small>Default 25. Choose up to 100; only missing activities are downloaded. Full-history import stays separate.</small></div><p class="muted settings-note">Requires Garmin Connect and internet access. Disconnect deletes the local key; revoke it in Garmin Connect to invalidate it remotely.</p></div><div class="garmin-usb-panel"><strong>Garmin via USB</strong><p class="muted">Connect your Edge using a USB data cable. Find saved FIT rides, copy them into your local archive, and import—without Garmin Connect or Strava.</p><button id="garminScan" type="button">Find connected Garmin</button><div hidden="" id="garminUsbFound"><label for="garminUsbDevice">Connected device</label><select id="garminUsbDevice"></select><button class="primary full" id="garminUsbImport" type="button">Copy &amp; import FIT rides</button></div><button id="garminOpenArchive" type="button">Open local FIT archive</button><div aria-live="polite" class="muted" id="garminUsbStatus" role="status">USB mass-storage Garmin devices only. Recordings on the device are never deleted.</div></div><div class="settings-watch strava-sync-panel" id="stravaSettings"><h3>Strava GPX sync · no developer API</h3><p class="muted settings-note">Import a Strava history ZIP once, then check the latest 25 activities by default (configurable from 1 to 50) for missing GPX routes. Automatic checks require a separate one-time browser sign-in. This is unofficial website automation, prohibited by Strava's terms and subject to interruption; use only if you accept that limitation.</p><label class="toggle" for="stravaTerms"><input id="stravaTerms" type="checkbox"/> I understand this uses an unofficial Strava website workflow and may be restricted by Strava's terms.</label><div class="settings-actions"><div><strong>Experimental automatic GPX sync · separate sign-in</strong><small>Sign in through the dedicated browser profile. Your existing browser cookies and passwords are not copied.</small><small>The session survives application updates while valid. Reconnect if Strava expires it.</small><small id="stravaBrowserStatus" role="status">Disconnected. Automated sync requires a separate one-time sign-in.</small></div><button id="stravaBrowserConnect" type="button">Sign in for auto-sync</button><button id="stravaBrowserSync" type="button">Sync now</button><button id="stravaBrowserDisconnect" type="button">Disconnect &amp; delete session</button></div><div class="field"><label for="stravaSyncPreset">Automatic Strava GPX sync interval</label><select id="stravaSyncPreset"><option value="15">Every 15 minutes</option><option value="30">Every 30 minutes</option><option value="60" selected>Every hour · default</option><option value="120">Every 2 hours</option><option value="240">Every 4 hours</option><option value="custom">Custom interval…</option></select><label id="stravaSyncCustomLabel" for="stravaSyncCustom" hidden>Custom interval (minutes, 15–1440)</label><input id="stravaSyncCustom" type="number" min="15" max="1440" step="1" value="60" hidden/><small>Checks on startup, at this interval, and on demand. The newest 25 rides are checked by default; choose 1–50 below. Save settings to apply.</small></div><div class="field"><label for="stravaRecentCount">Recent Strava rides to check (1–50)</label><input id="stravaRecentCount" type="number" min="1" max="50" step="1" value="25" inputmode="numeric"/><small>Default 25. Only missing rides are downloaded; this does not change your saved history.</small></div><p class="muted settings-note">Disconnect deletes the local browser session, not your imported activities. Official Strava OAuth/API access is not part of this connection.</p></div></section></div><div class="settings-panel" id="settingsPanel-insights" role="tabpanel" aria-labelledby="settingsTab-insights" data-settings-panel="insights" hidden><div class="settings-panel-head"><p class="settings-kicker">Statistics & insights</p><h2>Insights</h2><p>Speed filtering and recorded activity measurements</p></div><section class="settings-section"><h2>Statistics &amp; data quality</h2><div class="settings-actions"><div><strong>Custom cycling speed filter</strong><small>Exclude unusually fast rides from speed charts using your chosen limit. Default: 50 mph (80.5 km/h). Routes and ride totals stay unchanged.</small></div><label class="anomaly-setting"><input id="filterSpeedAnomalies" type="checkbox"/><span>Enable filter</span></label></div><div class="field"><label for="speedThreshold">Maximum cycling speed</label><div class="speed-threshold-control"><input aria-describedby="speedThresholdUnit speedThresholdHint" id="speedThreshold" inputmode="decimal" max="200" min="5" step="0.1" type="number" value="50"/><span class="speed-threshold-suffix" id="speedThresholdUnit">mph</span></div><small id="speedThresholdHint">Only affects speed statistics when enabled; units follow your display preference.</small></div><div class="settings-actions smart-filter-row"><div><strong>Experimental · Detect unusual speeds</strong><small>Find exceptional speed outliers compared with similar rides. Works best with 12+ activities; review genuine fast rides before excluding them.</small></div><label class="anomaly-setting"><input id="filterSpeedSmart" type="checkbox"/><span>Enable anomaly filter</span></label></div><p class="muted settings-note" id="anomalyStatus">Both filters are optional and off by default. Your original activities, routes and non-speed totals are never changed.</p><div class="settings-actions"><div><strong>Review flagged rides</strong><small>Review flagged rides and approve genuine performances.</small><small aria-live="polite" class="anomaly-review-count" id="anomalyReviewCount" role="status">Checking saved filters…</small></div><button id="openSpeedReview" type="button">Review anomalies</button></div></section><section class="settings-section"><h2>Garmin &amp; advanced activity data</h2><div class="settings-actions"><div><strong>Show advanced activity insights</strong><small>Show available cadence, power, heart-rate, calories and weather measurements in Statistics and activity previews. Reimporting source FIT/ZIP files can enrich older rides.</small></div><label class="anomaly-setting"><input id="advancedData" type="checkbox"/><span>Enable advanced insights</span></label></div><p class="muted settings-note">Available values come from imported files. Missing values are not estimated.</p></section></div><div class="settings-panel" id="settingsPanel-library" role="tabpanel" aria-labelledby="settingsTab-library" data-settings-panel="library" hidden><div class="settings-panel-head"><p class="settings-kicker">Local library & backups</p><h2>Library & backups</h2><p>Storage, duplicates, backup and restore</p></div><section class="settings-section"><h2>Local data &amp; cache</h2><p class="muted settings-note">Your SQLite activity library stays local. Original source files are not modified by these tools.</p><div class="settings-actions"><div><strong>Refresh rendered map data</strong><small>Discard temporary map calculations and reload the current view. Imported activities remain untouched.</small></div><button id="clearViewCache">Refresh map cache</button></div><section class="v121-duplicates"><h3>Review possible duplicate recordings</h3><p class="muted settings-note">Run an optional, strict comparison of previously imported activities. Nothing is removed automatically. For combined Garmin/Strava recordings, your library-wide source rules decide which source supplies each available field. For separate strict duplicate pairs, you can still archive and restore either recording. Original FIT/GPX files are never deleted.</p><div class="settings-actions lh-source-settings-entry"><div><strong>Choose Garmin, Strava or file measurements</strong><small>Set library-wide preferences for distance, time, elevation, sensors and route data. Configure once; apply to every matching activity.</small></div><button type="button" id="openLibrarySources">Review data sources</button></div><div class="settings-actions"><div><strong>Find existing duplicates</strong><small>This scan runs only when requested and does not change map loading or your data.</small></div><button id="scanDuplicates" type="button">Scan library</button></div><div aria-live="polite" class="muted" id="duplicateStatus" role="status"></div><div class="v121-duplicate-list" id="duplicatePairs"></div><div class="v121-duplicate-list" id="duplicateArchive"></div></section><details class="settings-subdetails settings-danger"><summary>Delete activity data</summary><div class="settings-actions danger-block"><div><strong>Delete all imported activities</strong><small>Delete only LibreHeatmaps activity records, statistics and import history. Original FIT/GPX files, watched folders, saved account sessions and settings are retained. Connected accounts may reimport missing rides.</small></div><button class="danger" id="clearActivities">Delete local activity data</button></div></details><details class="settings-subdetails settings-storage"><summary>Local data location</summary><div class="local-storage"><strong>Local data location</strong><div class="path-label">Data folder</div><code id="dataFolder">Loading…</code><div class="path-label">SQLite database</div><code id="dataFile">Loading…</code><div class="settings-actions"><div><strong>Open local data folder</strong><small>View your database and diagnostic log in your file manager. Your original exports are never moved or deleted by this control.</small></div><button id="openDataFolder">Open folder</button></div></div></details></section><section class="settings-section"><h2>Portable library</h2><p class="muted settings-note">Library backups contain the original GPS locations and telemetry. Keep backups and exported routes private unless you intend to share those locations.</p><div class="settings-actions"><div><strong>Portable library backup</strong><small>Download a self-contained ZIP of the local SQLite library and settings. Original downloaded FIT/GPX/Strava ZIP files are not included.</small></div><button id="backupLibrary" type="button">Download backup ZIP</button></div><div class="settings-actions"><div><strong>Verify a downloaded backup</strong><small>Check ZIP integrity, database health, and activity count without changing your library. Verify the saved file before clearing activities.</small></div><button id="verifyLibrary" type="button">Verify backup ZIP</button><input accept=".zip" hidden="" id="verifyLibraryFile" type="file"/></div><div class="settings-actions"><div><strong>Restore a library</strong><small>Replace the current local library with a verified LibreHeatmaps backup. Create a backup first; this operation requires confirmation.</small></div><button id="restoreLibrary" type="button">Restore from ZIP</button><input accept=".zip" hidden="" id="restoreLibraryFile" type="file"/></div><div class="muted" id="libraryStatus" role="status"></div></section></div><div class="settings-panel" id="settingsPanel-updates" role="tabpanel" aria-labelledby="settingsTab-updates" data-settings-panel="updates" hidden><div class="settings-panel-head"><p class="settings-kicker">Software updates</p><h2>Updates</h2><p>Check and install verified LibreHeatmaps releases</p></div><section class="settings-section"><h2>Software update</h2><p class="muted settings-note">Current version: <strong id="installedVersion">1.3.1</strong>. LibreHeatmaps checks GitHub in the background after opening and periodically while active. Settings also offers a manual refresh. Only release metadata is requested; activity data stays local. Downloads are SHA-256 verified before installation.</p><div class="settings-actions"><div><strong>Available releases</strong><small>New versions are checked automatically in the background. Refresh manually at any time. Your GPS data is never sent to GitHub.</small></div><button id="checkUpdate">Check for updates</button></div><div class="settings-actions"><div><strong id="updateInstallHeading">Install a verified release</strong><small id="updateInstallHelp">Previous app files are saved together in a dated ZIP inside LibreHeatmaps-backups. Imported activities stay untouched. Restart after updating.</small></div><button disabled="" id="installUpdate">Install update</button></div><div aria-live="polite" class="settings-status" id="updateStatus" role="status"></div><a hidden="" href="https://github.com/Gubna-Tech" id="releaseLink" rel="noreferrer noopener" target="_blank">View release on GitHub</a></section></div><div class="settings-panel" id="settingsPanel-about" role="tabpanel" aria-labelledby="settingsTab-about" data-settings-panel="about" hidden>
+<dialog id="sourceReviewDialog" class="lh-source-dialog" aria-labelledby="sourceReviewTitle"><div class="dialog-head"><div><h2 id="sourceReviewTitle">Data source priorities</h2><p class="muted">Choose your preferred source for each measurement. One setting applies across your library and future imports.</p></div><button id="closeSourceReview" type="button">Close</button></div><div id="sourceReviewList" class="lh-source-review-list"></div><div id="sourceReviewStatus" role="status" aria-live="polite" class="muted"></div></dialog><dialog id="activityEditDialog" class="v122-review-dialog" aria-labelledby="editActivityTitle"><div class="dialog-head"><div><h2 id="editActivityTitle">Edit activity details</h2><p class="muted">Local corrections to names, gear and summary measurements. Raw FIT, GPX and TCX files are not changed.</p></div><button type="button" id="closeActivityEdit">Close</button></div><form id="activityEditForm"><div class="v122-edit-fields"><label>Name<input id="editRideName" maxlength="300" required></label><label>Activity type<input id="editRideSport" maxlength="80" required></label><label>Date<input id="editRideDate" type="date"></label><label>Known bike / gear<select id="editRideBikeSelect"><option value="">Choose from your library or enter a name</option></select></label><label>Bike / gear name<input id="editRideBike" maxlength="160" placeholder="e.g. Road bike"></label><label>Gear ID (optional)<input id="editRideGearId" maxlength="120"></label><label>Summary distance (km)<input id="editRideDistance" type="number" min="0" max="20000" step="any" placeholder="Not recorded"></label><label>Moving time (minutes)<input id="editRideMoving" type="number" min="0" max="1666666" step="any" placeholder="Not recorded"></label><label>Elapsed time (minutes)<input id="editRideElapsed" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Average speed (km/h)<input id="editRideAvgSpeed" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Maximum speed (km/h)<input id="editRideMaxSpeed" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Climbing (m)<input id="editRideElevation" type="number" min="0" max="1000000" step="any" placeholder="Not recorded"></label><label>Average heart rate (bpm)<input id="editRideHeartRate" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Average power (W)<input id="editRidePower" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Average cadence (rpm)<input id="editRideCadence" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Calories (kcal)<input id="editRideCalories" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Device average temperature (°C)<input id="editRideTemp" type="number" step="any" placeholder="Not recorded"></label><label>Device maximum temperature (°C)<input id="editRideMaxTemp" type="number" step="any" placeholder="Not recorded"></label><label>Weather temperature (°C)<input id="editRideWeatherTemp" type="number" step="any" placeholder="Not recorded"></label><label>Wind speed (km/h)<input id="editRideWind" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Wind gust (km/h)<input id="editRideGust" type="number" min="0" step="any" placeholder="Not recorded"></label></div><section class="v122-speed-review"><div><strong>Review speed estimates</strong><p class="muted">Calculate an average from corrected distance and moving time; inspect GPS samples, elevation changes and similar routes before accepting a possible maximum speed. Recorded telemetry is never rewritten.</p></div><button type="button" id="reviewSpeedEstimate">Analyze speeds</button><div id="speedEstimateStatus" role="status" aria-live="polite"></div><button type="button" id="useSpeedEstimate" hidden>Fill suggested speed fields</button></section><p class="muted">Summary corrections affect library statistics. They do not rewrite the GPS positions, timestamps, device telemetry, or original source files. Original values are kept for restoring.</p><div class="v122-edit-actions"><button id="restoreActivityEdit" type="button" disabled>Restore original details</button><button id="saveActivityEdit" class="primary" type="submit">Save activity</button></div><div id="activityEditStatus" class="muted" role="status" aria-live="polite"></div></form></dialog><dialog id="routeRepairDialog" class="v122-review-dialog" aria-labelledby="routeRepairTitle"><div class="dialog-head"><div><h2 id="routeRepairTitle">Experimental GPS spike repair</h2><p class="muted">Review a proposed route change before applying. No automatic route edits.</p></div><button type="button" id="closeRouteRepair">Close</button></div><p id="routeRepairStatus" role="status" aria-live="polite">Checking GPS track and timestamped samples…</p><canvas id="routeRepairCanvas" width="900" height="270" role="img" aria-label="Comparison of original GPS route in pink and proposed GPS route in green"></canvas><div class="v122-repair-legend"><span>● Original track</span><span>● Proposed track</span></div><div id="routeRepairSummary" class="muted"></div><div id="routeRepairCandidates" class="v122-repair-candidates"></div><div class="v122-edit-actions"><button id="restoreRouteRepair" type="button" hidden>Restore original GPS route</button><button id="applyRouteRepair" type="button" class="primary" disabled>Apply selected repairs</button></div><p class="muted">This conservative detector requires timestamped GPS measurements and proposes only isolated, implausibly fast excursions. Genuine out-and-back routes and larger GPS errors may require manual source-data correction. The original coordinates and telemetry are retained in your local database for restoration; source FIT files are never changed.</p></dialog><dialog id="flyoverDialog" aria-labelledby="flyoverTitle"><div class="flyover-shell"><div class="flyover-top"><div class="flyover-heading"><h2 id="flyoverTitle">3D Flyover</h2><p id="flyoverSubline">Activity replay</p></div><div id="flyoverTerrainBadge" role="status" aria-live="polite">Loading 3D scene…</div><button type="button" id="flyoverClose" aria-label="Close 3D flyover">Back to preview</button></div><div id="flyoverViewport" aria-label="Interactive 3D terrain with a recorded GPS route"></div><div class="flyover-controls"><div class="flyover-actions"><button type="button" id="flyoverPlay" disabled>Play flyover</button><button type="button" id="flyoverFollow" aria-pressed="true">Following rider</button><label>Playback speed <select id="flyoverSpeedControl" aria-label="Flyover playback speed"><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label><label>Surface <select id="flyoverSurface" aria-label="Flyover terrain surface"><option value="relief" selected>3D scenery + satellite</option><option value="satellite">Flat satellite · reference</option></select></label><label>Terrain relief <select id="flyoverRelief" aria-label="Flyover terrain relief"><option value="1">Natural · 1×</option><option value="2.6" selected>Enhanced · 2.6×</option></select></label><label>Camera <select id="flyoverCameraMode" aria-label="Flyover camera view"><option value="scenic" selected>Cinematic · aerial</option><option value="closer">Closer · rider</option></select></label></div><input id="flyoverProgress" type="range" min="0" max="1000" step="1" value="0" disabled aria-label="Scrub 3D activity replay"><div class="flyover-times"><span>Start</span><span id="flyoverPercent">0%</span><span>Finish</span></div><div class="flyover-metrics"><div><span>Distance along route</span><strong id="flyoverDistance">—</strong></div><div><span id="flyoverClockLabel">Recording time</span><strong id="flyoverClock">—</strong></div><div><span>Speed</span><strong id="flyoverSpeed">—</strong></div><div><span>Elevation</span><strong id="flyoverElevation">—</strong></div><div><span>Heart rate</span><strong id="flyoverHeart">—</strong></div><div><span>Cadence</span><strong id="flyoverCadence">—</strong></div><div><span>Power</span><strong id="flyoverPower">—</strong></div><div><span>Temperature</span><strong id="flyoverTemp">—</strong></div></div><p class="flyover-disclosure">Flyover loads MapLibre, satellite imagery, elevation tiles and optional OpenStreetMap-based 3D building tiles on demand. Providers can see your IP address and viewed map area; your activity library is not uploaded.</p><div id="flyoverStatus" role="status" aria-live="polite"></div></div></div></dialog><dialog id="welcomeDialog" aria-labelledby="welcomeTitle"><div class="welcome-icon" aria-hidden="true">✦</div><h2 id="welcomeTitle">Welcome to LibreHeatmaps</h2><p>Your own GPS heatmaps and activity history, on your computer. Get started by importing a complete Strava or Garmin account ZIP (no extraction needed) or individual FIT, GPX, or TCX tracks.</p><div class="welcome-steps"><strong>Have a Strava account?</strong><span>Strava → Settings → My Account → Download My Account → Get Started. Select the entire downloaded ZIP here when it arrives—do not extract it or select the activity files individually.</span><strong>Have a Garmin account?</strong><span>Select your complete Garmin account export ZIP as downloaded. LibreHeatmaps also reads FIT tracks stored inside its nested ZIP files.</span></div><p class="welcome-privacy">Your GPS data stays on this device. Online map backgrounds request map tiles from external providers.</p><div class="welcome-actions"><button id="welcomeLater" type="button">Explore first</button><button id="welcomeImport" type="button" class="primary">Import my GPS data</button></div></dialog><dialog id="settingsDialog"><div class="dialog-head"><div class="settings-dialog-brand"><img alt="" aria-hidden="true" height="44" src="/logo.png" width="44"/><div><h2>Settings</h2><div class="muted">Customize the map and manage locally stored activity data</div></div></div><button aria-label="Close settings" class="settings-close" id="closeSettings" title="Close settings" type="button">×</button></div><div class="settings-layout"><nav class="settings-nav" id="settingsCategories" role="tablist" aria-label="Settings sections" aria-orientation="vertical"><div class="settings-nav-caption">PREFERENCES</div><button class="settings-category" type="button" id="settingsTab-appearance" data-settings-category="appearance" role="tab" aria-controls="settingsPanel-appearance" aria-selected="true" tabindex="0"><strong>Appearance</strong><small>Map & display</small></button><button class="settings-category" type="button" id="settingsTab-imports" data-settings-category="imports" role="tab" aria-controls="settingsPanel-imports" aria-selected="false" tabindex="-1"><strong>Imports & connections</strong><small>Files, Garmin & Strava</small></button><button class="settings-category" type="button" id="settingsTab-insights" data-settings-category="insights" role="tab" aria-controls="settingsPanel-insights" aria-selected="false" tabindex="-1"><strong>Insights</strong><small>Statistics & insights</small></button><button class="settings-category" type="button" id="settingsTab-library" data-settings-category="library" role="tab" aria-controls="settingsPanel-library" aria-selected="false" tabindex="-1"><strong>Library & backups</strong><small>Local library & backups</small></button><button class="settings-category" type="button" id="settingsTab-updates" data-settings-category="updates" role="tab" aria-controls="settingsPanel-updates" aria-selected="false" tabindex="-1"><strong>Updates</strong><small>Software updates</small></button><div class="lh-about-rail-separator" aria-hidden="true"></div><button class="settings-category lh-about-tab" type="button" id="settingsTab-about" data-settings-category="about" role="tab" aria-controls="settingsPanel-about" aria-selected="false" tabindex="-1"><strong>About LibreHeatmaps</strong><small>Our story & values</small></button></nav><div class="settings-panels" id="settingsPanels"><div class="settings-panel" id="settingsPanel-appearance" role="tabpanel" aria-labelledby="settingsTab-appearance" data-settings-panel="appearance"><div class="settings-panel-head"><p class="settings-kicker">Map & display</p><h2>Appearance</h2><p>Choose units, map backgrounds and heatmap colors</p></div><section class="settings-section"><h2>Appearance</h2><div class="field"><label for="settingsActivityFocus">Activity focus</label><select id="settingsActivityFocus"><option value="cycling">Cycling · default</option><option value="foot">Running &amp; walking</option><option value="all">All GPS activities</option></select><small>Switch between cycling, running/walking and all activities. This changes visible data and terminology, never original files. Also available in the sidebar.</small></div><div class="field"><label for="settingsUnits">Display units</label><select id="settingsUnits"><option value="mi">Miles, mph, feet and °F</option><option value="km">Kilometers, km/h, meters and °C</option></select></div><div class="field"><label for="palette">Heat color scale</label><select id="palette"><option value="classic">Purple → red → orange → white</option><option value="ember">Ember · red → orange → gold</option><option value="violet">Violet · purple → magenta → white</option><option value="ocean">Ocean · blue → cyan → white</option><option value="forest">Forest · teal → lime → yellow</option></select><div aria-label="Selected heat scale preview" class="palette-preview" id="palettePreview" role="img"></div><div class="palette-ends"><span>Less traveled</span><span>More traveled</span></div></div><div class="field"><label for="defaultMap">Default map background</label><select id="defaultMap"><option value="dark">Dark</option><option value="light">Light</option><option value="satellite">Satellite</option></select></div><p class="muted settings-note">Changes can be previewed immediately and saved to your local data folder. Close without saving to discard them. Online map tiles can be disabled in Map view at any time.</p><button id="resetAppearance">Restore appearance defaults</button></section></div><div class="settings-panel" id="settingsPanel-imports" role="tabpanel" aria-labelledby="settingsTab-imports" data-settings-panel="imports" hidden><div class="settings-panel-head"><p class="settings-kicker">Files & connected accounts</p><h2>Imports & connections</h2><p>Automatic file imports, Garmin and Strava GPX</p></div><section class="settings-section" id="fileImportSettings"><h2>File imports</h2><p class="muted settings-note">Use the top-left Import button or drag-and-drop for manual files. Automatic imports and account connections are optional.</p><div class="settings-watch"><h3>Your automatic import folder</h3><p class="muted settings-note">Choose any existing local or network folder. New FIT, GPX, TCX, KML, KMZ, GeoJSON, coordinate CSV and recognized .gps files import on startup and about every 15 seconds while open. Nothing is moved or deleted; subfolders are not scanned. Leave blank to disable.</p><label for="watchFolder">Watched activity folder</label><input autocomplete="off" id="watchFolder" placeholder="Leave blank to turn automatic import off" spellcheck="false" type="text"/><div class="settings-actions"><div><small id="watchStatus" role="status">Automatic import is off.</small></div><button id="watchBrowse" type="button">Choose folder…</button><button id="watchRescan" type="button">Scan now</button></div></div><div class="settings-watch garmin-cloud-panel"><h3>Garmin wireless activity sync</h3><p class="muted settings-note">Wirelessly import original FIT recordings through Garmin Connect using your Personal API key. Checks run at startup, on your chosen timer, or with Sync now. If you select a watched folder, downloaded originals can also be saved there. Garmin Connect—not your PC—receives the Edge's Wi-Fi uploads.</p><p class="muted settings-note"><a href="https://connect.garmin.com/" rel="noopener noreferrer" target="_blank">Open Garmin Connect to create a Personal API key</a> · <a href="https://developer.garmin.com/gc-developer-program/personal/personal-faq/" rel="noopener noreferrer" target="_blank">Garmin's setup instructions</a></p><label for="garminPersonalKey">Personal API key (only needed when connecting or replacing it)</label><input autocomplete="new-password" id="garminPersonalKey" placeholder="Paste your personal Garmin API key" spellcheck="false" type="password"/><div class="settings-actions"><div><small aria-live="polite" id="garminPersonalStatus" role="status">Wireless sync is not connected.</small></div><button id="garminPersonalConnect" type="button">Connect Garmin</button><button id="garminPersonalSync" type="button">Sync now</button><button id="garminPersonalDisconnect" type="button">Disconnect</button></div><div class="settings-actions"><div><strong>Import complete Garmin history</strong><small>For older rides beyond your chosen recent-activity limit. Reviews 50 activities per batch, waits between batches, and resumes after restarting LibreHeatmaps. Original recordings and saved settings are preserved.</small><small id="garminHistoryStatus" role="status" aria-live="polite">Not started</small></div><button id="garminHistoryStart" type="button">Import full history</button><button id="garminHistoryPause" type="button" disabled>Pause</button></div><div class="settings-actions"><div><strong>Automatic Garmin checks</strong><small>Pause scheduled checks without disconnecting your account or deleting activities. Manual Sync now remains available. Pausing also suspends automatic full-history progress until re-enabled.</small></div><label class="anomaly-setting"><input id="garminAutoSyncEnabled" type="checkbox" checked/><span>Enabled</span></label></div><div class="field"><label for="garminSyncPreset">Automatic Garmin sync interval</label><select id="garminSyncPreset"><option value="15">Every 15 minutes</option><option value="30">Every 30 minutes</option><option selected="" value="60">Every hour · default</option><option value="120">Every 2 hours</option><option value="240">Every 4 hours</option><option value="custom">Custom interval…</option></select><label for="garminSyncCustom" hidden="" id="garminSyncCustomLabel">Custom interval (minutes, 15–1440)</label><input hidden="" id="garminSyncCustom" max="1440" min="15" step="1" type="number" value="60"/><small>Checks on startup, at this interval, and on demand. Save settings to apply.</small></div><div class="field"><label for="garminRecentCount">Recent Garmin activities to check (1–100)</label><input id="garminRecentCount" type="number" min="1" max="100" step="1" value="25" inputmode="numeric"/><small>Default 25, maximum 100 per scheduled recent check. Garmin may return fewer than requested. This does not scan your full account; use Import full history below for older recordings. Continuous history import resumes after restarts.</small></div><p class="muted settings-note">Requires Garmin Connect and internet access. Disconnect deletes the local key; revoke it in Garmin Connect to invalidate it remotely.</p></div><div class="garmin-usb-panel"><strong>Garmin via USB</strong><p class="muted">Connect your Edge using a USB data cable. Find saved FIT rides, copy them into your local archive, and import—without Garmin Connect or Strava.</p><button id="garminScan" type="button">Find connected Garmin</button><div hidden="" id="garminUsbFound"><label for="garminUsbDevice">Connected device</label><select id="garminUsbDevice"></select><button class="primary full" id="garminUsbImport" type="button">Copy &amp; import FIT rides</button></div><button id="garminOpenArchive" type="button">Open local FIT archive</button><div aria-live="polite" class="muted" id="garminUsbStatus" role="status">USB mass-storage Garmin devices only. Recordings on the device are never deleted.</div></div><div class="settings-watch strava-sync-panel" id="stravaSettings"><h3>Strava GPX sync · no developer API</h3><p class="muted settings-note">Import a Strava history ZIP once, then check the latest 25 activities by default (configurable from 1 to 50) for missing GPX routes. Automatic checks require a separate one-time browser sign-in. This is unofficial website automation, prohibited by Strava's terms and subject to interruption; use only if you accept that limitation.</p><label class="toggle" for="stravaTerms"><input id="stravaTerms" type="checkbox"/> I understand this uses an unofficial Strava website workflow and may be restricted by Strava's terms.</label><div class="settings-actions"><div><strong>Experimental automatic GPX sync · separate sign-in</strong><small>Sign in through the dedicated browser profile. Your existing browser cookies and passwords are not copied.</small><small>The session survives application updates while valid. Reconnect if Strava expires it.</small><small id="stravaBrowserStatus" role="status">Disconnected. Automated sync requires a separate one-time sign-in.</small></div><button id="stravaBrowserConnect" type="button">Sign in for auto-sync</button><button id="stravaBrowserSync" type="button">Sync now</button><button id="stravaBrowserDisconnect" type="button">Disconnect &amp; delete session</button></div><div class="settings-actions"><div><strong>Automatic Strava checks</strong><small>Pause scheduled checks without disconnecting your account or deleting activities. Manual Sync now remains available.</small></div><label class="anomaly-setting"><input id="stravaAutoSyncEnabled" type="checkbox" checked/><span>Enabled</span></label></div><div class="field"><label for="stravaSyncPreset">Automatic Strava GPX sync interval</label><select id="stravaSyncPreset"><option value="15">Every 15 minutes</option><option value="30">Every 30 minutes</option><option value="60" selected>Every hour · default</option><option value="120">Every 2 hours</option><option value="240">Every 4 hours</option><option value="custom">Custom interval…</option></select><label id="stravaSyncCustomLabel" for="stravaSyncCustom" hidden>Custom interval (minutes, 15–1440)</label><input id="stravaSyncCustom" type="number" min="15" max="1440" step="1" value="60" hidden/><small>Checks on startup, at this interval, and on demand. The newest 25 rides are checked by default; choose 1–50 below. Save settings to apply.</small></div><div class="field"><label for="stravaRecentCount">Recent Strava rides to check (1–50)</label><input id="stravaRecentCount" type="number" min="1" max="50" step="1" value="25" inputmode="numeric"/><small>Default 25. Only missing rides are downloaded; this does not change your saved history.</small></div><p class="muted settings-note">Disconnect deletes the local browser session, not your imported activities. Official Strava OAuth/API access is not part of this connection.</p></div></section></div><div class="settings-panel" id="settingsPanel-insights" role="tabpanel" aria-labelledby="settingsTab-insights" data-settings-panel="insights" hidden><div class="settings-panel-head"><p class="settings-kicker">Statistics & insights</p><h2>Insights</h2><p>Speed filtering and recorded activity measurements</p></div><section class="settings-section"><h2>Statistics &amp; data quality</h2><div class="settings-actions"><div><strong>Custom cycling speed filter</strong><small>Exclude unusually fast rides from speed charts using your chosen limit. Default: 50 mph (80.5 km/h). Routes and ride totals stay unchanged.</small></div><label class="anomaly-setting"><input id="filterSpeedAnomalies" type="checkbox"/><span>Enable filter</span></label></div><div class="field"><label for="speedThreshold">Maximum cycling speed</label><div class="speed-threshold-control"><input aria-describedby="speedThresholdUnit speedThresholdHint" id="speedThreshold" inputmode="decimal" max="200" min="5" step="0.1" type="number" value="50"/><span class="speed-threshold-suffix" id="speedThresholdUnit">mph</span></div><small id="speedThresholdHint">Only affects speed statistics when enabled; units follow your display preference.</small></div><div class="settings-actions smart-filter-row"><div><strong>Experimental · Detect unusual speeds</strong><small>Find exceptional speed outliers compared with similar rides. Works best with 12+ activities; review genuine fast rides before excluding them.</small></div><label class="anomaly-setting"><input id="filterSpeedSmart" type="checkbox"/><span>Enable anomaly filter</span></label></div><p class="muted settings-note" id="anomalyStatus">Both filters are optional and off by default. Your original activities, routes and non-speed totals are never changed.</p><div class="settings-actions"><div><strong>Review flagged rides</strong><small>Review flagged rides and approve genuine performances.</small><small aria-live="polite" class="anomaly-review-count" id="anomalyReviewCount" role="status">Checking saved filters…</small></div><button id="openSpeedReview" type="button">Review anomalies</button></div></section><section class="settings-section"><h2>Garmin &amp; advanced activity data</h2><div class="settings-actions"><div><strong>Show advanced activity insights</strong><small>Show available cadence, power, heart-rate, calories and weather measurements in Statistics and activity previews. Reimporting source FIT/ZIP files can enrich older rides.</small></div><label class="anomaly-setting"><input id="advancedData" type="checkbox"/><span>Enable advanced insights</span></label></div><p class="muted settings-note">Available values come from imported files. Missing values are not estimated.</p></section></div><div class="settings-panel" id="settingsPanel-library" role="tabpanel" aria-labelledby="settingsTab-library" data-settings-panel="library" hidden><div class="settings-panel-head"><p class="settings-kicker">Local library & backups</p><h2>Library & backups</h2><p>Storage, duplicates, backup and restore</p></div><section class="settings-section"><h2>Local data &amp; cache</h2><p class="muted settings-note">Your SQLite activity library stays local. Original source files are not modified by these tools.</p><div class="settings-actions"><div><strong>Refresh rendered map data</strong><small>Discard temporary map calculations and reload the current view. Imported activities remain untouched.</small></div><button id="clearViewCache">Refresh map cache</button></div><section class="v121-duplicates"><h3>Review possible duplicate recordings</h3><p class="muted settings-note">Run an optional, strict comparison of previously imported activities. Nothing is removed automatically. For combined Garmin/Strava recordings, your library-wide source rules decide which source supplies each available field. For separate strict duplicate pairs, you can still archive and restore either recording. Original FIT/GPX files are never deleted.</p><div class="settings-actions lh-source-settings-entry"><div><strong>Choose Garmin, Strava or file measurements</strong><small>Set library-wide preferences for distance, time, elevation, sensors and route data. Configure once; apply to every matching activity.</small></div><button type="button" id="openLibrarySources">Review data sources</button></div><div class="settings-actions"><div><strong>Find existing duplicates</strong><small>This scan runs only when requested and does not change map loading or your data.</small></div><button id="scanDuplicates" type="button">Scan library</button></div><div aria-live="polite" class="muted" id="duplicateStatus" role="status"></div><div class="v121-duplicate-list" id="duplicatePairs"></div><div class="v121-duplicate-list" id="duplicateArchive"></div></section><details class="settings-subdetails settings-danger"><summary>Delete activity data</summary><div class="settings-actions danger-block"><div><strong>Delete all imported activities</strong><small>Delete only LibreHeatmaps activity records, statistics and import history. Original FIT/GPX files, watched folders, saved account sessions and settings are retained. Connected accounts may reimport missing rides.</small></div><button class="danger" id="clearActivities">Delete local activity data</button></div></details><details class="settings-subdetails settings-storage"><summary>Local data location</summary><div class="local-storage"><strong>Local data location</strong><div class="path-label">Data folder</div><code id="dataFolder">Loading…</code><div class="path-label">SQLite database</div><code id="dataFile">Loading…</code><div class="settings-actions"><div><strong>Open local data folder</strong><small>View your database and diagnostic log in your file manager. Your original exports are never moved or deleted by this control.</small></div><button id="openDataFolder">Open folder</button></div></div></details></section><section class="settings-section"><h2>Portable library</h2><p class="muted settings-note">Library backups contain the original GPS locations and telemetry. Keep backups and exported routes private unless you intend to share those locations.</p><div class="settings-actions"><div><strong>Portable library backup</strong><small>Download a self-contained ZIP of the local SQLite library and settings. Original downloaded FIT/GPX/Strava ZIP files are not included.</small></div><button id="backupLibrary" type="button">Download backup ZIP</button></div><div class="settings-actions"><div><strong>Verify a downloaded backup</strong><small>Check ZIP integrity, database health, and activity count without changing your library. Verify the saved file before clearing activities.</small></div><button id="verifyLibrary" type="button">Verify backup ZIP</button><input accept=".zip" hidden="" id="verifyLibraryFile" type="file"/></div><div class="settings-actions"><div><strong>Restore a library</strong><small>Replace the current local library with a verified LibreHeatmaps backup. Create a backup first; this operation requires confirmation.</small></div><button id="restoreLibrary" type="button">Restore from ZIP</button><input accept=".zip" hidden="" id="restoreLibraryFile" type="file"/></div><div class="muted" id="libraryStatus" role="status"></div></section></div><div class="settings-panel" id="settingsPanel-updates" role="tabpanel" aria-labelledby="settingsTab-updates" data-settings-panel="updates" hidden><div class="settings-panel-head"><p class="settings-kicker">Software updates</p><h2>Updates</h2><p>Check and install verified LibreHeatmaps releases</p></div><section class="settings-section"><h2>Software update</h2><p class="muted settings-note">Current version: <strong id="installedVersion">1.3.2</strong>. LibreHeatmaps checks GitHub in the background after opening and periodically while active. Settings also offers a manual refresh. Only release metadata is requested; activity data stays local. Downloads are SHA-256 verified before installation.</p><div class="settings-actions"><div><strong>Available releases</strong><small>New versions are checked automatically in the background. Refresh manually at any time. Your GPS data is never sent to GitHub.</small></div><button id="checkUpdate">Check for updates</button></div><div class="settings-actions"><div><strong id="updateInstallHeading">Install a verified release</strong><small id="updateInstallHelp">Previous app files are saved together in a dated ZIP inside LibreHeatmaps-backups. Imported activities stay untouched. Restart after updating.</small></div><button disabled="" id="installUpdate">Install update</button></div><div aria-live="polite" class="settings-status" id="updateStatus" role="status"></div><a hidden="" href="https://github.com/Gubna-Tech" id="releaseLink" rel="noreferrer noopener" target="_blank">View release on GitHub</a></section></div><div class="settings-panel" id="settingsPanel-about" role="tabpanel" aria-labelledby="settingsTab-about" data-settings-panel="about" hidden>
  <div class="settings-panel-head"><p class="settings-kicker">OUR STORY</p><h2>About LibreHeatmaps</h2><p>Built for cyclists. Open to every adventure.</p></div>
  <div class="lh-about-hero"><span class="lh-about-edition">LIBREHEATMAPS · OPEN SOURCE</span><h3>Your routes. Your history. Your perspective.</h3><p>Free, open-source GPS heatmaps. Your data stays local. Your history stays yours.</p></div>
  <section class="settings-section lh-about-story"><h3>Created by Gubna</h3><p>LibreHeatmaps was created by Gubna to make exploring a lifetime of GPS adventures accessible without giving up ownership of the data behind them. Cycling is our passion, but everyone who records a route should be able to explore it.</p><p>The app is developed in collaboration with <a href="https://trailsidecycles.com/" target="_blank" rel="noopener noreferrer">Trailside Cycles</a>. That partnership reflects our love of bikes, local cycling communities, and the stories behind every ride.</p></section>
@@ -9142,7 +9448,7 @@ if(state.known===0){zoomWaiting=false;canvas.style.opacity='1';$('busy').classLi
 const key=heatViewRequest(state.z);if(key===loadedKey){zoomWaiting=false;canvas.style.transform='';canvas.style.opacity='1';$('busy').classList.add('hidden');queueRender();return;}
 const id=state.generation;if(controller)controller.abort();controller=new AbortController();$('busy').textContent='Refining heatmap…';$('busy').classList.remove('hidden');
 try{const res=await fetch('/api/view?'+key,{signal:controller.signal,headers:{'X-LibreHeatmaps-View-Session':viewSession,'X-LibreHeatmaps-View-Serial':String(++viewSequence)}});if(!res.ok)throw Error('Map request failed: '+res.status);
-const data=await res.json();if(id!==state.generation)return;state.data=data;if(window.lhJourneySpaceRefresh)window.lhJourneySpaceRefresh();heatVisitGrid=new Map();
+const data=await res.json();if(id!==state.generation)return;state.data=data;heatVisitGrid=new Map();
 for(const cell of data.visits||[]){if(Array.isArray(cell)&&cell.length===3)heatVisitGrid.set(cell[0]+','+cell[1],cell[2]);}
 heatVisitTooltip.hidden=true;previousGeometry=null;loadedKey=key;zoomWaiting=false;
 if(!garminHomeActive||state.activeRideId)$('mapDetail').textContent=state.activeRideId?'Selected route · '+data.activities.toLocaleString()+' matching activity':data.activities.toLocaleString()+' matching activities in map area';queueRender();scheduleHeatPrefetch()}
@@ -9150,7 +9456,7 @@ catch(e){if(e.name!=='AbortError'){zoomWaiting=false;canvas.style.transform='';c
 finally{if(id===state.generation)$('busy').classList.add('hidden')}
 }
 let statsRefreshRevision=0;
-async function refreshStats(zoom=false){const requestRevision=++statsRefreshRevision;loadedKey='';const s=await getJson('/api/stats');if(requestRevision!==statsRefreshRevision)return;if(s.count===0&&s.first_launch&&!$('welcomeDialog').open&&!welcomeHandled){welcomeHandled=true;requestAnimationFrame(()=>{$('welcomeDialog').showModal()})}const previous=state.known;state.known=s.count;state.bounds=s.bounds;state.focusBounds=s.focus_bounds||s.bounds;$('activityCount').textContent=s.count.toLocaleString();$('pointCount').textContent=s.points.toLocaleString();$('empty').classList.toggle('hidden',s.count>0);const current=$('sport').value;$('sport').innerHTML='<option value="">All activity types</option>';for(const [name,n] of s.types){if(!matchesActivityFocus(name))continue;const opt=document.createElement('option');opt.value=name;opt.textContent=name+' ('+n+')';$('sport').appendChild(opt)}$('sport').value=current;$('dateRange').textContent=s.first?'Available: '+s.first+' to '+s.last:'';if(s.count&&(zoom||!previous))fitBounds(state.focusBounds);else scheduleData();lhLoadTimeLens().catch(()=>{})}
+async function refreshStats(zoom=false){const requestRevision=++statsRefreshRevision;loadedKey='';const s=await getJson('/api/stats');if(requestRevision!==statsRefreshRevision)return;if(s.count===0&&s.first_launch&&!$('welcomeDialog').open&&!welcomeHandled){welcomeHandled=true;requestAnimationFrame(()=>{$('welcomeDialog').showModal()})}const previous=state.known;state.known=s.count;state.bounds=s.bounds;state.focusBounds=s.focus_bounds||s.bounds;$('activityCount').textContent=s.count.toLocaleString();$('pointCount').textContent=s.points.toLocaleString();$('empty').classList.toggle('hidden',s.count>0);const current=$('sport').value;$('sport').innerHTML='<option value="">All activity types</option>';for(const [name,n] of s.types){if(!matchesActivityFocus(name))continue;const opt=document.createElement('option');opt.value=name;opt.textContent=name+' ('+n+')';$('sport').appendChild(opt)}$('sport').value=current;$('dateRange').textContent=s.first?'Available: '+lhUSDate(s.first)+' to '+lhUSDate(s.last):'';if(s.count&&(zoom||!previous))fitBounds(state.focusBounds);else scheduleData();lhLoadTimeLens().catch(()=>{})}
 function chooseMap(mode){state.mode=mode;$('defaultMap').value=mode;document.querySelectorAll('[data-map]').forEach(b=>b.classList.toggle('primary',b.dataset.map===mode));tileMap();queueRender();savePreferences()}
 document.querySelectorAll('[data-map]').forEach(b=>b.onclick=()=>chooseMap(b.dataset.map));
 function updatePrivacy(){
@@ -9184,12 +9490,25 @@ async function dismissWelcome(){if(!$('welcomeDialog').open)return;$('welcomeDia
 $('welcomeLater').onclick=()=>dismissWelcome();
 $('welcomeImport').onclick=()=>{dismissWelcome();$('file').click()};
 $('welcomeDialog').addEventListener('cancel',e=>{e.preventDefault();dismissWelcome()});
+
+function lhUSDate(value){
+ const source=String(value??'');const parts=/^(\d{4})-(\d{2})-(\d{2})(?=$|[ T])/.exec(source);
+ if(!parts)return source;
+ const valid=new Date(parts[1]+'-'+parts[2]+'-'+parts[3]+'T12:00:00Z');
+ if(!Number.isFinite(valid.getTime())||valid.toISOString().slice(0,10)!==parts[1]+'-'+parts[2]+'-'+parts[3])return source;
+ return parts[2]+'/'+parts[3]+'/'+parts[1]+source.slice(10).replace(/^T/,' ');
+}
+function lhUSMonth(value,compact=false){
+ const source=String(value??'');const parts=/^(\d{4})-(\d{2})$/.exec(source);
+ if(!parts||Number(parts[2])<1||Number(parts[2])>12)return source;
+ return parts[2]+'/'+(compact?parts[1].slice(-2):parts[1]);
+}
 function nice(n,dec=0){return Number(n||0).toLocaleString(undefined,{maximumFractionDigits:dec,minimumFractionDigits:dec})}
 function distanceLabel(m){const miles=$('units').value==='mi';return nice(m/(miles?1609.344:1000),1)+(miles?' mi':' km')}
 function paceLabel(speedMps){if(!Number.isFinite(speedMps)||speedMps<=0)return 'Not recorded';const minutes=($('units').value==='mi'?1609.344:1000)/speedMps/60;if(!Number.isFinite(minutes)||minutes>120)return 'Not recorded';const seconds=Math.round(minutes*60),unit=$('units').value==='mi'?'mi':'km';return Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')+' /'+unit}
 function timeLabel(s){if(s===null||s===undefined||!Number.isFinite(s))return 'Not recorded';return s<3600?Math.round(Math.max(0,s)/60).toLocaleString()+' min':nice(s/3600,1)+' h'}
 function statsParams(){const p=new URLSearchParams();p.set('focus',activityFocus);for(const [k,id] of [['sport','statsSport'],['bike','statsBike'],['year','statsYear'],['month','statsMonth']]){const v=$(id).value;if(v)p.set(k,v)}return p}
-function bars(root,rows,key,asDistance=true){const el=$(root);el.replaceChildren();if(!rows.length){el.textContent='No dated activities in this selection.';return}const top=Math.max(...rows.map(r=>r[key]),1);for(const row of rows){const line=document.createElement('div');line.className='chart-row';const label=document.createElement('span'),track=document.createElement('div'),bar=document.createElement('div'),value=document.createElement('strong');label.textContent=row.year||(row.month?new Date(row.month+'-01T12:00:00').toLocaleDateString(undefined,{month:'short',year:'2-digit'}):'');track.className='chart-track';bar.className='chart-bar';bar.style.width=Math.max(1.5,100*row[key]/top)+'%';track.append(bar);value.textContent=asDistance?distanceLabel(row[key]):nice(row[key]);line.append(label,track,value);el.append(line)}}
+function bars(root,rows,key,asDistance=true){const el=$(root);el.replaceChildren();if(!rows.length){el.textContent='No dated activities in this selection.';return}const top=Math.max(...rows.map(r=>r[key]),1);for(const row of rows){const line=document.createElement('div');line.className='chart-row';const label=document.createElement('span'),track=document.createElement('div'),bar=document.createElement('div'),value=document.createElement('strong');label.textContent=row.year||(row.month?lhUSMonth(row.month,true):'');track.className='chart-track';bar.className='chart-bar';bar.style.width=Math.max(1.5,100*row[key]/top)+'%';track.append(bar);value.textContent=asDistance?distanceLabel(row[key]):nice(row[key]);line.append(label,track,value);el.append(line)}}
 const ANALYTICS_SPECS={
  speedHistoryChart:{family:'speed',kind:'timeline',source:'speed_history',value:'speed_kmh',summary:'typical',unit:'speed',defaultStyle:'line',styles:['line','area','bar'],help:'Compares the typical average moving speed of recorded rides in each time period. Average gives equal weight to each eligible ride; Median reduces the influence of exceptionally fast or slow rides. Missing moving times are excluded.'},
  speedDistributionChart:{family:'speed',kind:'histogram',source:'speed_history',value:'speed_kmh',unit:'speed',defaultStyle:'bar',styles:['bar','area','cumulative'],help:'Counts how many recorded activities fall into each average-speed range. This is a distribution of whole-ride averages, not of instantaneous speeds. The optional cycling anomaly filter affects which rides contribute.'},
@@ -9205,7 +9524,7 @@ function analyticsReadPrefs(){let p={};try{p=JSON.parse(localStorage.getItem('li
 let analyticsPrefs=analyticsReadPrefs(),analyticsSeries={};
 function analyticsSavePrefs(){try{localStorage.setItem('libreheatmaps_analytics_views_v1',JSON.stringify(analyticsPrefs))}catch(e){}}
 function analyticsDateNumber(day){const t=Date.parse(String(day||'')+'T12:00:00Z');return Number.isFinite(t)?Math.floor(t/86400000):null}
-function analyticsDateString(n,kind){const d=new Date(n*86400000);if(!Number.isFinite(d.getTime()))return '';if(kind==='year')return d.getUTCFullYear().toString();if(kind==='month')return d.toLocaleDateString(undefined,{month:'short',year:'2-digit',timeZone:'UTC'});return d.toLocaleDateString(undefined,{month:'short',day:'numeric',year:'2-digit',timeZone:'UTC'})}
+function analyticsDateString(n,kind){const d=new Date(n*86400000);if(!Number.isFinite(d.getTime()))return '';const year=String(d.getUTCFullYear()),month=String(d.getUTCMonth()+1).padStart(2,'0'),day=String(d.getUTCDate()).padStart(2,'0');if(kind==='year')return year;if(kind==='month')return month+'/'+year.slice(-2);return month+'/'+day+'/'+year}
 function analyticsTimeBucket(day,grain){const d=new Date(day*86400000);if(grain==='year'){d.setUTCMonth(0,1)}else if(grain==='month'){d.setUTCDate(1)}else{d.setUTCDate(d.getUTCDate()-(d.getUTCDay()+6)%7)}return Math.floor(d.getTime()/86400000)}
 function analyticsMedian(values){const a=values.slice().sort((x,y)=>x-y),n=a.length;return n?(n%2?a[(n-1)/2]:(a[n/2-1]+a[n/2])/2):0}
 function analyticsNiceStep(value){if(!(value>0))return 1;const order=Math.pow(10,Math.floor(Math.log10(value))),scaled=value/order;return (scaled<=1?1:scaled<=2?2:scaled<=2.5?2.5:scaled<=5?5:10)*order}
@@ -9232,7 +9551,7 @@ function analyticsMakePlot(container,series,spec,style){container.replaceChildre
  t(L,T-10,yName,'start','plot-label');
  for(let i=0;i<=4;i++){const val=ymin+(ymax-ymin)*i/4,y=Y(val);analyticsSVG('line',{x1:L,y1:y,x2:W-R,y2:y,class:'plot-grid'},svg);t(L-10,y+4,analyticsValue(val,series.yUnit,true),'end')}
  analyticsSVG('line',{x1:L,y1:T+PH,x2:W-R,y2:T+PH,class:'plot-axis'},svg);
- const fmtX=v=>series.xUnit==='date'?analyticsDateString(v,analyticsPrefs.grain):series.xUnit==='minutes'?v<60?Math.round(v)+'m':(v/60).toFixed(v>=600?0:1)+'h':analyticsValue(v,series.xUnit,true);
+ const fmtX=v=>series.xUnit==='date'?((analyticsPrefs.grain==='week'&&W<700)?analyticsDateString(v,analyticsPrefs.grain).replace(/\/(\d{2})\d{2}$/, '/$1'):analyticsDateString(v,analyticsPrefs.grain)):series.xUnit==='minutes'?v<60?Math.round(v)+'m':(v/60).toFixed(v>=600?0:1)+'h':analyticsValue(v,series.xUnit,true);
  if(spec.kind==='histogram'){const maxLabels=Math.max(2,Math.floor(PW/83)),gap=Math.max(1,Math.ceil((rows.length-1)/(maxLabels-1))),indices=[];for(let i=0;i<rows.length;i+=gap)indices.push(i);while(indices.length>1&&X(rows[rows.length-1].x)-X(rows[indices[indices.length-1]].x)<92)indices.pop();if(indices[indices.length-1]!==rows.length-1)indices.push(rows.length-1);for(const i of indices){const r=rows[i],tick=analyticsValue(r.left,series.xUnit,true)+(r.isTail?'+':'–'+analyticsValue(r.right,series.xUnit,true));t(X(r.x),H-23,tick,i===0?'start':i===rows.length-1?'end':'middle')}}else{for(let i=0;i<=(W<500?3:5);i++){const n=W<500?3:5,v=xmin+(xmax-xmin)*i/n;t(X(v),H-23,fmtX(v),i===0?'start':i===n?'end':'middle')}}
  t(L+PW/2,H-4,series.xUnit==='date'?'Activity date':series.xUnit==='minutes'?'Moving duration':series.xUnit==='speed'?'Average speed ('+analyticsUnits().speed+')':'Distance ('+analyticsUnits().distance+')','middle','plot-label');
  const showTip=(event,row,label)=>{const rect=container.getBoundingClientRect(),sx=event?.clientX??rect.left+X(row.x),sy=event?.clientY??rect.top+Y(row.y);tip.textContent=label||((row.label||fmtX(row.x))+' · '+analyticsValue(row.y,series.yUnit)+' · '+row.n+' '+(row.n===1?'ride':'rides'));tip.hidden=false;const px=Math.max(5,Math.min((sx-rect.left)+13,W-215));tip.style.left=px+'px';tip.style.top=Math.max(4,Math.min(sy-rect.top-47,H-54))+'px'};
@@ -9380,10 +9699,10 @@ function lhRecordPreviewDraw(points){lhDrawLocalRouteMap(lhRecordPreviewMap,poin
 function lhRecordPreviewShow(target){const id=target.dataset.lhPreviewId;if(!id)return;const serial=++lhRecordPreviewSerial;lhRecordPreviewTarget=target;const rect=target.getBoundingClientRect(),outer=$('statsDialog').getBoundingClientRect();
  const left=Math.max(outer.left+9,Math.min(outer.right-303,rect.left+rect.width/2-146)),top=Math.max(outer.top+80,Math.min(outer.bottom-234,rect.top-25));
  lhRecordPreview.style.left=Math.max(8,left)+'px';lhRecordPreview.style.top=Math.max(8,top)+'px';lhRecordPreviewTitle.textContent=target.dataset.lhPreviewTitle||'Recorded activity';lhRecordPreviewMeta.textContent='Local route preview';lhRecordPreviewNote.textContent='Loading GPS geometry…';lhRecordPreview.hidden=false;lhRecord3D.hidden=true;lhRecordPreviewElevation(String(id),serial);
- const cached=lhRecordPreviewCache.get(String(id));if(cached){lhRecordPreviewMeta.textContent=[cached.day,cached.sport,distanceLabel(cached.distance_m)].filter(Boolean).join(' · ');lhRecordPreviewNote.textContent='Select this record to open the detailed activity map.';lhRecordPreviewDraw(cached.points);return}
+ const cached=lhRecordPreviewCache.get(String(id));if(cached){lhRecordPreviewMeta.textContent=[lhUSDate(cached.day),cached.sport,distanceLabel(cached.distance_m)].filter(Boolean).join(' · ');lhRecordPreviewNote.textContent='Select this record to open the detailed activity map.';lhRecordPreviewDraw(cached.points);return}
  getJson('/api/activity?id='+encodeURIComponent(id)).then(data=>{if(serial!==lhRecordPreviewSerial||!$('statsDialog').open)return;
   lhRecordPreviewCache.set(String(id),data);if(lhRecordPreviewCache.size>8)lhRecordPreviewCache.delete(lhRecordPreviewCache.keys().next().value);
-  lhRecordPreviewMeta.textContent=[data.day,data.sport,distanceLabel(data.distance_m)].filter(Boolean).join(' · ');lhRecordPreviewNote.textContent='Select this record to open the detailed activity map.';lhRecordPreviewDraw(data.points);
+  lhRecordPreviewMeta.textContent=[lhUSDate(data.day),data.sport,distanceLabel(data.distance_m)].filter(Boolean).join(' · ');lhRecordPreviewNote.textContent='Select this record to open the detailed activity map.';lhRecordPreviewDraw(data.points);
  }).catch(()=>{if(serial===lhRecordPreviewSerial)lhRecordPreviewNote.textContent='Route preview unavailable. Select to open the activity.'})
 }
 function lhRegisterRecordHover(el,id,label){if(!id)return;el.dataset.lhPreviewId=String(id);el.dataset.lhPreviewTitle=label||'Recorded activity';el.setAttribute('aria-describedby','lhRecordPreview');
@@ -9415,7 +9734,7 @@ const conditions=[],performance=[],endurance=[],sensors=[],history=[];
 const unitsImperial=$('units').value==='mi';
 const tempValue=v=>nice(unitsImperial?v*9/5+32:v,1)+(unitsImperial?' °F':' °C');
 const windValue=v=>nice(v*(unitsImperial?2.236936:3.6),1)+(unitsImperial?' mph':' km/h');
-const detail=r=>[r.name,r.day].filter(Boolean).join(' · ');
+const detail=r=>[r.name,lhUSDate(r.day)].filter(Boolean).join(' · ');
 if(activityFocus!=='foot'&&s.longest_ride)endurance.push(['Longest ride',distanceLabel(s.longest_ride.distance_m),detail(s.longest_ride),s.longest_ride.id]);
 if(s.longest&&(activityFocus==='foot'||!s.longest_ride))endurance.push(['Longest activity',distanceLabel(s.longest.distance_m),detail(s.longest),s.longest.id]);
 if(s.longest_moving)endurance.push(['Longest moving time',timeLabel(s.longest_moving.moving_seconds),detail(s.longest_moving),s.longest_moving.id]);
@@ -9444,7 +9763,7 @@ if(s.advanced_enabled){
  addAdvanced(sensors,'highest_avg_heart_rate','Highest average heart rate',v=>nice(v,0)+' bpm');
  addAdvanced(sensors,'most_calories','Most recorded calories',v=>nice(v,0)+' kcal');
 }
-if(s.top_month)history.push(['Most active month',nice(s.top_month.count)+' activities',s.top_month.month]);
+if(s.top_month)history.push(['Most active month',nice(s.top_month.count)+' activities',lhUSMonth(s.top_month.month)]);
 if(s.top_year)history.push(['Most active year',nice(s.top_year.count)+' activities',s.top_year.year]);
 if(s.favorite_weekday)history.push(['Favorite activity day',s.favorite_weekday,'Most frequently recorded']);
 if(s.active_weeks)history.push(['Weeks with activity',nice(s.active_weeks),'Recorded activity weeks']);
@@ -9509,22 +9828,22 @@ function renderAdvanced(data){
   const step=plotW/recent.length,barWidth=Math.max(3,Math.min(23,step*.66));
   for(let i=0;i<recent.length;i++){
    const [month,value,count]=recent[i],x=left+(i+.5)*step,y=pointY(value),height=Math.max(1.5,Math.abs(y-baseY)),rect=analyticsSVG('rect',{x:x-barWidth/2,y:Math.min(y,baseY),width:barWidth,height,rx:Math.min(3,barWidth/3),fill:value<0?'#B66A32':'#F4D35E'},svg),tip=analyticsSVG('title',{},rect);
-   tip.textContent=month+' · '+value.toLocaleString(undefined,{maximumFractionDigits:1})+' '+unit+' · '+count+' activities';
+   tip.textContent=lhUSMonth(month)+' · '+value.toLocaleString(undefined,{maximumFractionDigits:1})+' '+unit+' · '+count+' activities';
   }
   const count=Math.min(5,recent.length);for(let k=0;k<count;k++){
-   const i=count===1?0:Math.round(k*(recent.length-1)/(count-1)),month=recent[i][0],tick=analyticsSVG('text',{x:left+(i+.5)*step,y:viewH-14,'font-size':11,'text-anchor':'middle',fill:'#D7E3E6'},svg);tick.textContent=month.slice(2,4)+'/'+month.slice(5,7);
+   const i=count===1?0:Math.round(k*(recent.length-1)/(count-1)),month=recent[i][0],tick=analyticsSVG('text',{x:left+(i+.5)*step,y:viewH-14,'font-size':11,'text-anchor':'middle',fill:'#D7E3E6'},svg);tick.textContent=lhUSMonth(month,true);
   }
   const chart=document.createElement('div');chart.className='advanced-chart';chart.append(svg);
-  const info=document.createElement('p');info.className='muted';info.textContent=recent[0][0]+' – '+recent.at(-1)[0]+' · '+recent.length+' recorded months · '+unit;
+  const info=document.createElement('p');info.className='muted';info.textContent=lhUSMonth(recent[0][0])+' – '+lhUSMonth(recent.at(-1)[0])+' · '+recent.length+' recorded months · '+unit;
   const details=document.createElement('details');details.className='advanced-table';const sum=document.createElement('summary');sum.textContent='▸ View monthly values';const table=document.createElement('table'),thead=document.createElement('thead'),tr=document.createElement('tr');
   for(const name of ['Month','Value ('+unit+')','Activities']){const th=document.createElement('th');th.textContent=name;tr.append(th)}thead.append(tr);table.append(thead);
-  const body=document.createElement('tbody');for(const [month,value,count] of recent){const row=document.createElement('tr');for(const val of [month,value.toLocaleString(undefined,{maximumFractionDigits:1}),count.toLocaleString()]){const cell=document.createElement('td');cell.textContent=String(val);row.append(cell)}body.append(row)}table.append(body);details.append(sum,table);
+  const body=document.createElement('tbody');for(const [month,value,count] of recent){const row=document.createElement('tr');for(const val of [lhUSMonth(month),value.toLocaleString(undefined,{maximumFractionDigits:1}),count.toLocaleString()]){const cell=document.createElement('td');cell.textContent=String(val);row.append(cell)}body.append(row)}table.append(body);details.append(sum,table);
   card.append(chart,info,details);charts.append(card)
  }
 }
 function renderRideList(target,rides){
 const root=$(target);root.replaceChildren();if(!rides||!rides.length){root.textContent='No activities in this selection.';return}
-for(const ride of rides){const wrapper=document.createElement('div');wrapper.className='lh-activity-action';const button=document.createElement('button');button.type='button';button.className='ride-list-item';button.title='Open route preview';const name=document.createElement('strong');name.textContent=ride.name||'Untitled activity';const meta=document.createElement('span');meta.textContent=[ride.day,ride.sport,distanceLabel(ride.distance_m)].filter(Boolean).join(' · ');button.append(name,meta);button.onclick=()=>{lhRecordPreviewHide();openRidePreview(ride.id)};lhRegisterRecordHover(button,ride.id,ride.name||'Recorded activity');const to3d=document.createElement('button');to3d.type='button';to3d.className='lh-activity-3d';to3d.textContent='Elevation';to3d.title='Explore recorded elevation in 3D';to3d.setAttribute('aria-label','Open 3D elevation for '+(ride.name||'this activity'));to3d.onclick=()=>lhOpen3DFromList(ride.id);const toFlyover=document.createElement('button');toFlyover.type='button';toFlyover.className='lh-activity-flyover';toFlyover.textContent='Flyover';toFlyover.title='Open the existing online 3D terrain flyover';toFlyover.setAttribute('aria-label','Open 3D flyover for '+(ride.name||'this activity'));toFlyover.onclick=()=>lhOpenFlyoverFromList(ride.id);wrapper.append(button,to3d,toFlyover);root.append(wrapper)}
+for(const ride of rides){const wrapper=document.createElement('div');wrapper.className='lh-activity-action';const button=document.createElement('button');button.type='button';button.className='ride-list-item';button.title='Open route preview';const name=document.createElement('strong');name.textContent=ride.name||'Untitled activity';const meta=document.createElement('span');meta.textContent=[lhUSDate(ride.day),ride.sport,distanceLabel(ride.distance_m)].filter(Boolean).join(' · ');button.append(name,meta);button.onclick=()=>{lhRecordPreviewHide();openRidePreview(ride.id)};lhRegisterRecordHover(button,ride.id,ride.name||'Recorded activity');const to3d=document.createElement('button');to3d.type='button';to3d.className='lh-activity-3d';to3d.textContent='Elevation';to3d.title='Explore recorded elevation in 3D';to3d.setAttribute('aria-label','Open 3D elevation for '+(ride.name||'this activity'));to3d.onclick=()=>lhOpen3DFromList(ride.id);const toFlyover=document.createElement('button');toFlyover.type='button';toFlyover.className='lh-activity-flyover';toFlyover.textContent='Flyover';toFlyover.title='Open the existing online 3D terrain flyover';toFlyover.setAttribute('aria-label','Open 3D flyover for '+(ride.name||'this activity'));toFlyover.onclick=()=>lhOpenFlyoverFromList(ride.id);wrapper.append(button,to3d,toFlyover);root.append(wrapper)}
 }
 async function lhOpen3DFromList(id){lhRecordPreviewHide();await openRidePreview(id);if($('ridePreviewDialog').open&&previewRide&&String(previewRide.id)===String(id))await elevationOpen()}
 async function lhOpenFlyoverFromList(id){lhRecordPreviewHide();await openRidePreview(id);if($('ridePreviewDialog').open&&previewRide&&String(previewRide.id)===String(id))await openFlyover()}
@@ -9564,7 +9883,7 @@ function drawTelemetryMarker(){
  if(!Number.isFinite(x)||!Number.isFinite(y)||x<0||y<0||x>rideProjection.w||y>rideProjection.h)return;
  ctx.setTransform(rideProjection.dpr,0,0,rideProjection.dpr,0,0);ctx.beginPath();ctx.arc(x,y,10,0,Math.PI*2);ctx.fillStyle='#0D3B66';ctx.fill();ctx.lineWidth=2.5;ctx.strokeStyle='#fff0dc';ctx.stroke();ctx.beginPath();ctx.arc(x,y,5,0,Math.PI*2);ctx.fillStyle='#ffa54c';ctx.fill();ctx.setTransform(1,0,0,1,0,0);
 }
-function telemetryChartLayout(){const canvas=$('telemetryCanvas'),w=Math.max(240,canvas.clientWidth||canvas.parentElement.clientWidth||500),h=Math.max(160,canvas.clientHeight||220);return {canvas,w,h,left:54,right:16,top:24,bottom:30}}
+function telemetryChartLayout(){const canvas=$('telemetryCanvas'),w=Math.max(240,canvas.clientWidth||canvas.parentElement.clientWidth||500),h=Math.max(160,canvas.clientHeight||220);return {canvas,w,h,left:98,right:16,top:24,bottom:30}}
 function drawTelemetryChart(){
  const metric=activeTelemetryMetric(),layout=telemetryChartLayout(),{canvas,w,h,left,right,top,bottom}=layout,ctx=canvas.getContext('2d');if(!ctx)return;
  const dpr=Math.min(2,window.devicePixelRatio||1);canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr);ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);
@@ -9581,7 +9900,7 @@ function drawTelemetryChart(){
  const getX=i=>left+Math.max(0,Math.min(1,(telemetrySamples[i][0]-minT)/span))*plotW;
  const getY=v=>top+(hi-Math.max(lo,Math.min(hi,v)))/(hi-lo)*plotH;
  ctx.font='11px system-ui';ctx.textAlign='right';ctx.lineWidth=1;
- for(let k=0;k<=4;k++){const v=lo+(hi-lo)*k/4,y=getY(v);ctx.strokeStyle='#57476288';ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(w-right,y);ctx.stroke();ctx.fillStyle='#B8D0D7';ctx.fillText(Number(v.toFixed(1)).toLocaleString(),left-9,y+4)}
+ for(let k=0;k<=4;k++){const v=lo+(hi-lo)*k/4,y=getY(v);ctx.strokeStyle='#57476288';ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(w-right,y);ctx.stroke();ctx.fillStyle='#B8D0D7';ctx.fillText(metric.format(v),left-9,y+4)}
  ctx.textAlign='left';ctx.fillStyle='#B8D0D7';ctx.fillText('Start',left,h-7);ctx.textAlign='right';ctx.fillText('Finish',w-right,h-7);
  const gradient=ctx.createLinearGradient(left,0,w-right,0);gradient.addColorStop(0,'#0D3B66');gradient.addColorStop(.55,'#F4D35E');gradient.addColorStop(1,'#FFCE7C');
  ctx.strokeStyle=gradient;ctx.lineWidth=2.4;ctx.lineJoin='round';ctx.lineCap='round';ctx.beginPath();let drawing=false;
@@ -9625,7 +9944,7 @@ $('telemetryExplorePlace').addEventListener('click',()=>{
  state.lat=coords[0];state.lon=coords[1];state.z=Math.max(state.z,13);
  updateMap(true);lhExplorePlace(coords[0],coords[1]);
 });
-function telemetryPointer(e){if(!telemetrySamples.length)return;const r=$('telemetryCanvas').getBoundingClientRect();const left=54,right=16,at=Math.max(0,Math.min(1,(e.clientX-r.left-left)/Math.max(1,r.width-left-right)));const t0=telemetrySamples[0][0],target=t0+at*(telemetrySamples.at(-1)[0]-t0);let low=0,high=telemetrySamples.length-1;while(low<high){const mid=(low+high)>>1;if(telemetrySamples[mid][0]<target)low=mid+1;else high=mid}if(low>0&&Math.abs(telemetrySamples[low-1][0]-target)<Math.abs(telemetrySamples[low][0]-target))low--;if(low!==telemetrySelection)selectTelemetrySample(low)}
+function telemetryPointer(e){if(!telemetrySamples.length)return;const r=$('telemetryCanvas').getBoundingClientRect();const {left,right}=telemetryChartLayout(),at=Math.max(0,Math.min(1,(e.clientX-r.left-left)/Math.max(1,r.width-left-right)));const t0=telemetrySamples[0][0],target=t0+at*(telemetrySamples.at(-1)[0]-t0);let low=0,high=telemetrySamples.length-1;while(low<high){const mid=(low+high)>>1;if(telemetrySamples[mid][0]<target)low=mid+1;else high=mid}if(low>0&&Math.abs(telemetrySamples[low-1][0]-target)<Math.abs(telemetrySamples[low][0]-target))low--;if(low!==telemetrySelection)selectTelemetrySample(low)}
 $('telemetryCanvas').addEventListener('pointermove',telemetryPointer);$('telemetryCanvas').addEventListener('click',telemetryPointer);
 
 function updateSpeedReviewTab(info){
@@ -9643,7 +9962,7 @@ async function loadSpeedReview(){
   for(const [id,rides,empty] of [['reviewExcluded',data.excluded,'No activities are currently excluded in this selection.'],['reviewAllowed',data.allowed,'No approved exceptions in this selection.']]){
    const root=$(id);root.replaceChildren();if(!rides.length){const p=document.createElement('p');p.className='muted';p.textContent=empty;root.append(p);continue}
    for(const ride of rides){const b=document.createElement('button');b.type='button';b.className='review-item';const info=document.createElement('span'),name=document.createElement('strong'),meta=document.createElement('small'),reason=document.createElement('span');
-    name.textContent=ride.name||'Untitled activity';meta.textContent=[ride.day,ride.sport,distanceLabel(ride.distance_m)].filter(Boolean).join(' · ');reason.className='review-reasons';reason.textContent=ride.reasons.length?ride.reasons.join(' · '):'Approved by you';
+    name.textContent=ride.name||'Untitled activity';meta.textContent=[lhUSDate(ride.day),ride.sport,distanceLabel(ride.distance_m)].filter(Boolean).join(' · ');reason.className='review-reasons';reason.textContent=ride.reasons.length?ride.reasons.join(' · '):'Approved by you';
     info.append(name,meta,reason);const action=document.createElement('span');action.className='review-open';action.textContent='Preview ride';b.append(info,action);b.onclick=()=>openRidePreview(ride.id);root.append(b)}
   }
  }catch(e){status.textContent='Unable to review anomalies: '+e.message}
@@ -9921,7 +10240,7 @@ async function openFlyover(){
  if(!previewRide||!Array.isArray(previewRide.points)||previewRide.points.filter(Boolean).length<2)return;
  if(!state.online){$('ridePreviewStatus').textContent='Enable Online map tiles in Map view before opening 3D Flyover. Offline GPS preview remains available.';return}
  const id=++flyoverSession,ride=previewRide,dialog=$('flyoverDialog');flyoverRide=ride;flyoverProgress=0;flyoverFollow=true;flyoverCamera=null;flyoverTerrainWarning=false;flyoverShadingWarning=false;flyoverTerrainReady=false;flyoverBuildingsWarning=false;flyoverSceneDetail='';flyoverTerrainAttempt=0;flyoverTerrainSource='flyoverTerrain';clearTimeout(flyoverTerrainTimer);
- $('flyoverTitle').textContent=ride.name||'Activity flyover';$('flyoverSubline').textContent=[ride.day,ride.sport].filter(Boolean).join(' · ');
+ $('flyoverTitle').textContent=ride.name||'Activity flyover';$('flyoverSubline').textContent=[lhUSDate(ride.day),ride.sport].filter(Boolean).join(' · ');
  $('flyoverPlay').disabled=true;$('flyoverProgress').disabled=true;$('flyoverFollow').textContent='Following rider';$('flyoverFollow').setAttribute('aria-pressed','true');
  $('flyoverProgress').value='0';$('flyoverSpeedControl').value='1';$('flyoverRelief').value='2.6';$('flyoverSurface').value='relief';$('flyoverRelief').disabled=false;$('flyoverCameraMode').value='scenic';$('flyoverTerrainBadge').textContent='Loading 3D scenery…';$('flyoverTerrainBadge').classList.remove('is-error');flyoverStatus('Loading 3D renderer and recorded activity…');if(!dialog.open)dialog.showModal();
  try{
@@ -10011,8 +10330,8 @@ async function openRouteRepair(){if(!previewRide)return;routeRepairId=previewRid
 try{const review=await getJson('/api/route-repair?id='+routeRepairId);routeRepairSnapshot=review;
 if(review.applied){$('routeRepairStatus').textContent='A reviewed repair has been applied to this route.';$('routeRepairSummary').textContent=(review.changes?.length||0)+' GPS anomaly correction(s); original GPS coordinates and recorded telemetry are preserved for restoration.';$('restoreRouteRepair').hidden=false;return}
 $('routeRepairStatus').textContent=review.proposals.length?review.proposals.length+' high-confidence candidate(s) found; nothing has been changed.':'No high-confidence isolated spikes detected. No changes are recommended.';
-$('routeRepairSummary').textContent='Original stored GPS distance: '+(review.original_distance_m/1000).toFixed(2)+' km · All proposals applied: '+(review.proposed_distance_m/1000).toFixed(2)+' km. The visual preview shows all proposals; only checked repairs will be applied. Device-reported distance remains unchanged.';drawRouteRepairComparison(review);
-for(const proposal of review.proposals){const label=document.createElement('label'),input=document.createElement('input'),copy=document.createElement('span');input.type='checkbox';input.value=proposal.sample_index;input.checked=true;input.onchange=()=>{$('applyRouteRepair').disabled=!$('routeRepairCandidates').querySelector('input:checked')};copy.textContent='Suspicious GPS point: '+proposal.jump_speed_kmh+' km/h apparent jump over '+proposal.time_seconds+' seconds · detour ~'+proposal.detour_m+' m · original position '+proposal.outlier.join(', ')+' → interpolated between '+proposal.before.join(', ')+' and '+proposal.after.join(', ');label.append(input,copy);$('routeRepairCandidates').append(label)}$('applyRouteRepair').disabled=!review.proposals.length;
+$('routeRepairSummary').textContent='Original stored GPS distance: '+distanceLabel(review.original_distance_m)+' · All proposals applied: '+distanceLabel(review.proposed_distance_m)+'. The visual preview shows all proposals; only checked repairs will be applied. Device-reported distance remains unchanged.';drawRouteRepairComparison(review);
+for(const proposal of review.proposals){const label=document.createElement('label'),input=document.createElement('input'),copy=document.createElement('span');input.type='checkbox';input.value=proposal.sample_index;input.checked=true;input.onchange=()=>{$('applyRouteRepair').disabled=!$('routeRepairCandidates').querySelector('input:checked')};copy.textContent='Suspicious GPS point: '+nice(proposal.jump_speed_kmh*($('units').value==='mi'?.621371:1),1)+($('units').value==='mi'?' mph':' km/h')+' apparent jump over '+proposal.time_seconds+' seconds · detour ~'+nice(proposal.detour_m*($('units').value==='mi'?3.28084:1),0)+($('units').value==='mi'?' ft':' m')+' · original position '+proposal.outlier.join(', ')+' → interpolated between '+proposal.before.join(', ')+' and '+proposal.after.join(', ');label.append(input,copy);$('routeRepairCandidates').append(label)}$('applyRouteRepair').disabled=!review.proposals.length;
 }catch(e){$('routeRepairStatus').textContent='Review unavailable: '+e.message}}
 $('openRouteRepair').onclick=openRouteRepair;$('closeRouteRepair').onclick=()=>$('routeRepairDialog').close();
 $('applyRouteRepair').onclick=async()=>{if(!routeRepairId||!routeRepairSnapshot)return;const selection=[...$('routeRepairCandidates').querySelectorAll('input:checked')].map(el=>Number(el.value));if(!selection.length)return;if(!confirm('Apply '+selection.length+' reviewed GPS spike correction(s)?\n\nOriginal route and telemetry will be preserved in your local library for restoration.'))return;const btn=$('applyRouteRepair');btn.disabled=true;try{await v122Post('/api/route-repair',{activity_id:routeRepairId,action:'apply',selection});$('routeRepairDialog').close();await openRidePreview(routeRepairId);await refreshStats(true)}catch(e){$('routeRepairStatus').textContent=e.message;btn.disabled=false}};
@@ -10020,7 +10339,7 @@ $('restoreRouteRepair').onclick=async()=>{if(!routeRepairId||!confirm('Restore t
 
 async function openRidePreview(id){
 const dialog=$('ridePreviewDialog');v123PendingPeak=null;previewRide=null;ridePreviewView=null;$('showRideMap').disabled=true;$('openActivitySources').disabled=true;$('openFlyover').disabled=true;$('openElevation').disabled=true;$('openActivityEdit').disabled=true;$('openRouteRepair').disabled=true;$('ridePreviewTitle').textContent='Loading activity…';$('ridePreviewSubtitle').textContent='Private, local GPS preview';$('ridePreviewDetails').replaceChildren();$('ridePreviewStatus').textContent='Reading the route from your local database…';if(!dialog.open)dialog.showModal();$('rideReviewPanel').hidden=true;$('rideTelemetry').hidden=true;
-try{const data=await getJson('/api/activity?id='+encodeURIComponent(id));if(!dialog.open)return;previewRide=data;$('ridePreviewTitle').textContent=data.name||'Untitled activity';$('ridePreviewDialog').querySelector('.v120-telemetry-heading strong').textContent=activityFocus==='foot'?'Activity telemetry':'Ride telemetry';$('telemetryScrub').setAttribute('aria-label',activityFocus==='foot'?'Select recorded activity position':'Select recorded ride position');$('ridePreviewSubtitle').textContent=[data.day,data.sport].filter(Boolean).join(' · ');$('ridePreviewStatus').textContent=state.online?'Your GPS route stays local. Optional '+(state.mode==='satellite'?'Esri satellite imagery':'OpenStreetMap background')+' tiles contact the selected map provider.':'Online map tiles are disabled. The recorded GPS route remains visible without a background map.';$('showRideMap').disabled=false;$('openActivitySources').disabled=false;$('openActivityEdit').disabled=false;$('openRouteRepair').disabled=false;$('openFlyover').disabled=!(Array.isArray(data.points)&&data.points.filter(Boolean).length>=2);$('openElevation').disabled=$('openFlyover').disabled;
+try{const data=await getJson('/api/activity?id='+encodeURIComponent(id));if(!dialog.open)return;previewRide=data;$('ridePreviewTitle').textContent=data.name||'Untitled activity';$('ridePreviewDialog').querySelector('.v120-telemetry-heading strong').textContent=activityFocus==='foot'?'Activity telemetry':'Ride telemetry';$('telemetryScrub').setAttribute('aria-label',activityFocus==='foot'?'Select recorded activity position':'Select recorded ride position');$('ridePreviewSubtitle').textContent=[lhUSDate(data.day),data.sport].filter(Boolean).join(' · ');$('ridePreviewStatus').textContent=state.online?'Your GPS route stays local. Optional '+(state.mode==='satellite'?'Esri satellite imagery':'OpenStreetMap background')+' tiles contact the selected map provider.':'Online map tiles are disabled. The recorded GPS route remains visible without a background map.';$('showRideMap').disabled=false;$('openActivitySources').disabled=false;$('openActivityEdit').disabled=false;$('openRouteRepair').disabled=false;$('openFlyover').disabled=!(Array.isArray(data.points)&&data.points.filter(Boolean).length>=2);$('openElevation').disabled=$('openFlyover').disabled;
 const speedUnit=$('units').value==='mi'?' mph':' km/h',speedFactor=$('units').value==='mi'?2.236936:3.6;
 const recorded=n=>n===null||n===undefined||!Number.isFinite(Number(n))?null:Number(n);
 const facts=[['Distance',distanceLabel(data.distance_m)],['Moving time',timeLabel(data.moving_seconds)],['Elapsed time',timeLabel(data.elapsed_seconds)],['Elevation gain',recorded(data.elevation_m)===null?'Not recorded':nice(data.elevation_m*($('units').value==='mi'?3.28084:1),0)+($('units').value==='mi'?' ft':' m')],[activityFocus==='foot'?'Average pace':'Average speed',recorded(data.avg_speed)===null?'Not recorded':activityFocus==='foot'?paceLabel(data.avg_speed):nice(data.avg_speed*speedFactor,1)+speedUnit],[activityFocus==='foot'?'Peak speed':'Maximum speed',recorded(data.max_speed)===null?'Not recorded':nice(data.max_speed*speedFactor,1)+speedUnit],...((activityFocus==='foot')?[]:[['Average power',recorded(data.avg_power)===null?'Not recorded':nice(data.avg_power,0)+' W']]),['Average heart rate',recorded(data.avg_heart_rate)===null?'Not recorded':nice(data.avg_heart_rate,0)+' bpm'],...((activityFocus==='foot')?[]:[['Gear',data.bike||'Not recorded']]),['GPS samples',nice(data.point_count,0)],['GPS track distance',recorded(data.gps_distance_m)===null?'Not recorded':distanceLabel(data.gps_distance_m)],['Source distance',recorded(data.reported_distance_m)===null?'Not recorded':distanceLabel(data.reported_distance_m)]];
@@ -10091,9 +10410,9 @@ $('clearRide').onclick=()=>{state.activeRideId=null;$('clearRide').hidden=true;$
 window.addEventListener('resize',()=>{if($('ridePreviewDialog').open&&previewRide){drawRidePreview(previewRide);if(telemetrySamples.length)drawTelemetryChart()}});
 async function refreshInsights(){if($('statsDialog').open&&!$('statsData').hidden)loadDataTable();try{const info=await getJson('/api/insights?'+statsParams());fillStats(info);if($('statsDialog').open&&!$('statsReview').hidden)await loadSpeedReview()}catch(e){$('statAccuracy').textContent='Unable to load statistics: '+e.message}}
 async function refreshStatsFilters(){const s=await getJson('/api/stats');const oldSport=$('statsSport').value,oldYear=$('statsYear').value,oldBike=$('statsBike').value;$('statsSport').replaceChildren();let o=document.createElement('option');o.value='';o.textContent='All types';$('statsSport').append(o);for(const [name] of s.types){if(!matchesActivityFocus(name))continue;let e=document.createElement('option');e.value=name;e.textContent=name;$('statsSport').append(e)}$('statsSport').value=oldSport;$('statsBike').replaceChildren();let allBikes=document.createElement('option');allBikes.value='';allBikes.textContent='All bikes';$('statsBike').append(allBikes);for(const name of s.bikes||[]){const e=document.createElement('option');e.value=name;e.textContent=name;$('statsBike').append(e)}$('statsBike').value=oldBike;const overview=await getJson('/api/insights');$('statsYear').replaceChildren();o=document.createElement('option');o.value='';o.textContent='All years';$('statsYear').append(o);for(const y of overview.years){const e=document.createElement('option');e.value=y.year;e.textContent=y.year;$('statsYear').append(e)}$('statsYear').value=oldYear;statsYears=overview.months;updateStatsMonths()}
-function updateStatsMonths(){const old=$('statsMonth').value,year=$('statsYear').value;$('statsMonth').replaceChildren();const blank=document.createElement('option');blank.value='';blank.textContent='All months';$('statsMonth').append(blank);for(const m of statsYears.filter(m=>!year||m.month.startsWith(year))){const e=document.createElement('option');e.value=m.month;e.textContent=m.month;$('statsMonth').append(e)}$('statsMonth').value=old;if($('statsMonth').value!==old)$('statsMonth').value=''}
+function updateStatsMonths(){const old=$('statsMonth').value,year=$('statsYear').value;$('statsMonth').replaceChildren();const blank=document.createElement('option');blank.value='';blank.textContent='All months';$('statsMonth').append(blank);for(const m of statsYears.filter(m=>!year||m.month.startsWith(year))){const e=document.createElement('option');e.value=m.month;e.textContent=lhUSMonth(m.month);$('statsMonth').append(e)}$('statsMonth').value=old;if($('statsMonth').value!==old)$('statsMonth').value=''}
 $('statsTop').onclick=()=>{$('statsButton').click()};$('statsButton').onclick=async()=>{if(lhSourcePage.open)lhSourcePage.close();lhRailSelect('overview');selectStatsTab('overview');$('statsDialog').classList.add('lh-integrated-view');$('statsDialog').show();try{await refreshStatsFilters()}catch(e){$('statAccuracy').textContent=e.message}refreshInsights()};
-$('closeStats').onclick=lhReturnMap;$('openSpeedReview').onclick=async()=>{if(settingsDirty){showSettingsStatus('Save your speed-filter settings before reviewing anomalies.',true);return}if(!(savedSettings&& (savedSettings.filter_speed_anomalies||savedSettings.filter_speed_smart))){showSettingsStatus('Enable and save a speed filter to review flagged activities.',true);return}closeSettings();$('statsDialog').classList.add('lh-integrated-view');lhRailSelect('review');$('statsDialog').show();selectStatsTab('review');try{await refreshStatsFilters()}catch(e){}await refreshInsights()};$('units').onchange=async()=>{if(currentInsights)fillStats(currentInsights);loadDataTable();try{await v122Post('/api/display-units',{display_units:$('units').value});$('settingsUnits').value=$('units').value;showSavedSpeedThreshold(settingsSpeedThresholdMph);if(savedSettings)savedSettings.display_units=$('units').value}catch(e){console.warn('Could not store display units:',e.message)}};
+$('closeStats').onclick=lhReturnMap;$('openSpeedReview').onclick=async()=>{if(settingsDirty){showSettingsStatus('Save your speed-filter settings before reviewing anomalies.',true);return}if(!(savedSettings&& (savedSettings.filter_speed_anomalies||savedSettings.filter_speed_smart))){showSettingsStatus('Enable and save a speed filter to review flagged activities.',true);return}closeSettings();$('statsDialog').classList.add('lh-integrated-view');lhRailSelect('review');$('statsDialog').show();selectStatsTab('review');try{await refreshStatsFilters()}catch(e){}await refreshInsights()};$('units').onchange=async()=>{if(currentInsights)fillStats(currentInsights);loadDataTable();if(compareCurrentPair&&$('statsDialog').open&&!$('statsCompare').hidden){compareRenderMetrics(...compareCurrentPair);renderCompareOptions();renderCompareTrace()}if($('ridePreviewDialog').open&&telemetrySamples.length&&telemetrySelection>=0)selectTelemetrySample(telemetrySelection);if($('elevationDialog').open&&elevationTrace.length)elevationSelection(elevationSelected,false);try{await v122Post('/api/display-units',{display_units:$('units').value});$('settingsUnits').value=$('units').value;showSavedSpeedThreshold(settingsSpeedThresholdMph);if(savedSettings)savedSettings.display_units=$('units').value}catch(e){console.warn('Could not store display units:',e.message)}};
 $('statsSport').onchange=refreshInsights;$('statsBike').onchange=refreshInsights;$('statsMonth').onchange=refreshInsights;$('statsYear').onchange=()=>{updateStatsMonths();refreshInsights()};
 let sliderTimer=0;
 for(const id of ['radius','intensity','opacity','definition']){$(id).addEventListener('input',()=>{$(id+'Value').textContent=$(id).value+(id==='radius'?' px':'%');clearTimeout(sliderTimer);sliderTimer=setTimeout(queueRender,85);savePreferences()})}
@@ -10161,7 +10480,7 @@ function garminMessage(message,error=false){const node=$('garminUsbStatus');node
 $('garminScan').onclick=async()=>{const button=$('garminScan');button.disabled=true;garminMessage('Searching connected USB storage…');$('garminUsbFound').hidden=true;try{const data=await protectedAction('/api/garmin/scan');garminUsbDevices=data.devices||[];if(!garminUsbDevices.length){garminMessage('No Garmin activity folder found. Connect the Edge with a USB data cable and wait for Windows to recognize the removable drive.');return}const select=$('garminUsbDevice');select.replaceChildren();for(const device of garminUsbDevices){const option=document.createElement('option');option.value=device.id;option.textContent=device.label+' · '+device.count.toLocaleString()+' FIT files';select.appendChild(option)}$('garminUsbFound').hidden=false;garminMessage(garminUsbDevices.length+' Garmin drive(s) found. Files will be copied to '+data.archive+' before import.')}catch(e){garminMessage(e.message,true)}finally{button.disabled=false}};
 $('garminUsbImport').onclick=async()=>{const device=$('garminUsbDevice').value;if(!device)return;const button=$('garminUsbImport');button.disabled=true;let started=false;garminMessage('Starting local FIT copy…');try{const r=await fetch('/api/garmin/import',{method:'POST',headers:{'Content-Type':'application/json','X-LibreHeatmaps-Token':TOKEN},body:JSON.stringify({device})});const data=await r.json();if(!r.ok)throw Error(data.error||'USB import could not start');$('import').disabled=true;started=true;pollImport()}catch(e){garminMessage(e.message,true)}finally{if(!started)button.disabled=false}};
 $('garminOpenArchive').onclick=async()=>{try{await protectedAction('/api/garmin/open-archive');garminMessage('Opened local FIT archive.')}catch(e){garminMessage(e.message,true)}};
-async function refreshGarminPersonalStatus(){try{const data=await getJson('/api/garmin-personal/status');$('garminPersonalStatus').textContent=(data.authenticated?'Verified Garmin account · ':(data.connected?'API key saved (access not verified) · ':'Disconnected · '))+data.message;$('garminPersonalSync').disabled=!data.connected||data.running;$('garminPersonalDisconnect').disabled=!data.connected;
+async function refreshGarminPersonalStatus(){try{const data=await getJson('/api/garmin-personal/status');$('garminRecentHint').hidden=!data.connected;$('garminPersonalStatus').textContent=(data.authenticated?'Verified Garmin account · ':(data.connected?'API key saved (access not verified) · ':'Disconnected · '))+data.message;$('garminPersonalSync').disabled=!data.connected||data.running;$('garminPersonalDisconnect').disabled=!data.connected;
  const h=data.history||{};
  $('garminHistoryStatus').textContent=(h.active&&Number(h.reviewed)>0?'Checked '+Number(h.reviewed).toLocaleString()+' activities · '+Number(h.imported).toLocaleString()+' newly imported. ':'')+(h.message||'Not started');
  $('garminHistoryStart').textContent=h.completed?'Rescan full history':(h.cursor>0?'Resume full import':'Import full history');
@@ -10184,7 +10503,7 @@ async function refreshStravaBrowserStatus(){
  try{const data=await getJson('/api/strava-browser/status');
   stravaSessionPreviouslyAuthorized=!!data.session_saved;
   const stateLabel=data.reconnect_required?'Reconnect required':data.connected?'Session saved':'Disconnected';
-  $('stravaBrowserStatus').textContent=stateLabel+' · '+data.message+(data.last_sync?' Last completed check: '+data.last_sync:'');
+  $('stravaBrowserStatus').textContent=stateLabel+' · '+data.message+(data.last_sync?' Last completed check: '+lhUSDate(data.last_sync):'');
   $('stravaBrowserSync').disabled=!data.connected||data.running;
   $('stravaBrowserSync').title=data.running?'Connection or synchronization is already running':(!data.connected?'Sign in for auto-sync before checking rides':'Check for missing Strava GPX routes now');
   $('stravaBrowserConnect').disabled=!!data.running;
@@ -10372,11 +10691,11 @@ function updateGarminCustomVisibility(){
  $('garminSyncCustom').hidden=!custom;
  $('garminSyncCustomLabel').hidden=!custom;
 }
-function captureSettings(){return {appearance:captureAppearance(),filter_speed_anomalies:$('filterSpeedAnomalies').checked,filter_speed_smart:$('filterSpeedSmart').checked,advanced_data:$('advancedData').checked,speed_threshold_mph:settingsSpeedThresholdMph,garmin_sync_minutes:$('garminSyncPreset').value==='custom'?Number($('garminSyncCustom').value):Number($('garminSyncPreset').value),garmin_recent_count:Number($('garminRecentCount').value),strava_sync_minutes:$('stravaSyncPreset').value==='custom'?Number($('stravaSyncCustom').value):Number($('stravaSyncPreset').value),strava_recent_count:Number($('stravaRecentCount').value),display_units:$('settingsUnits').value,watch_folder:$('watchFolder').value.trim(),activity_focus:$('settingsActivityFocus').value}}
+function captureSettings(){return {appearance:captureAppearance(),filter_speed_anomalies:$('filterSpeedAnomalies').checked,filter_speed_smart:$('filterSpeedSmart').checked,advanced_data:$('advancedData').checked,speed_threshold_mph:settingsSpeedThresholdMph,garmin_auto_sync_enabled:$('garminAutoSyncEnabled').checked,strava_auto_sync_enabled:$('stravaAutoSyncEnabled').checked,garmin_sync_minutes:$('garminSyncPreset').value==='custom'?Number($('garminSyncCustom').value):Number($('garminSyncPreset').value),garmin_recent_count:Number($('garminRecentCount').value),strava_sync_minutes:$('stravaSyncPreset').value==='custom'?Number($('stravaSyncCustom').value):Number($('stravaSyncPreset').value),strava_recent_count:Number($('stravaRecentCount').value),display_units:$('settingsUnits').value,watch_folder:$('watchFolder').value.trim(),activity_focus:$('settingsActivityFocus').value}}
 function updateSaveState(){const indicator=$('settingsSaveState'),button=$('saveSettings');indicator.classList.toggle('dirty',settingsDirty);indicator.classList.toggle('error',!!settingsSaveError);indicator.classList.toggle('saved',!settingsDirty&&!settingsSaveError);indicator.textContent=settingsSaving?'Saving and verifying…':settingsSaveError||(settingsDirty?'Changes not saved yet':settingsVerifiedJustNow?'✓ Saved and applied on this computer':'Settings saved on this computer');button.disabled=settingsSaving;button.textContent=settingsSaving?'Saving…':'Save settings'}
 function markSettingsDirty(){if(!$('settingsDialog').open||appearanceApplying)return;settingsSaveError=null;settingsVerifiedJustNow=false;settingsDirty=JSON.stringify(captureSettings())!==JSON.stringify(savedSettings);updateSaveState();$('anomalyStatus').textContent=settingsDirty?'Changes are being previewed. Select Save settings to apply them to Statistics.':'Original recordings are never changed by either speed filter.';updateAnomalySummary()}
-function closeSettings(){if(settingsSaving)return;if(settingsDirty){if(!confirm('Discard unsaved settings changes?'))return;applyAppearance(savedSettings.appearance);$('filterSpeedAnomalies').checked=savedSettings.filter_speed_anomalies;$('filterSpeedSmart').checked=savedSettings.filter_speed_smart;$('advancedData').checked=savedSettings.advanced_data;$('settingsUnits').value=savedSettings.display_units;$('watchFolder').value=savedSettings.watch_folder||'';showSavedSpeedThreshold(savedSettings.speed_threshold_mph);setGarminSyncInterval(savedSettings.garmin_sync_minutes);$('garminRecentCount').value=savedSettings.garmin_recent_count||25;setStravaSyncInterval(savedSettings.strava_sync_minutes);$('stravaRecentCount').value=savedSettings.strava_recent_count||25;applyActivityFocus(savedSettings.activity_focus,false);settingsDirty=false;updateSaveState()}$('settingsDialog').close()}
-for(const name of ['filterSpeedAnomalies','filterSpeedSmart','advancedData','watchFolder','garminSyncCustom','garminRecentCount','stravaSyncCustom','settingsActivityFocus'])$(name).addEventListener('change',markSettingsDirty);
+function closeSettings(){if(settingsSaving)return;if(settingsDirty){if(!confirm('Discard unsaved settings changes?'))return;applyAppearance(savedSettings.appearance);$('filterSpeedAnomalies').checked=savedSettings.filter_speed_anomalies;$('filterSpeedSmart').checked=savedSettings.filter_speed_smart;$('advancedData').checked=savedSettings.advanced_data;$('settingsUnits').value=savedSettings.display_units;$('watchFolder').value=savedSettings.watch_folder||'';showSavedSpeedThreshold(savedSettings.speed_threshold_mph);$('garminAutoSyncEnabled').checked=savedSettings.garmin_auto_sync_enabled!==false;$('stravaAutoSyncEnabled').checked=savedSettings.strava_auto_sync_enabled!==false;setGarminSyncInterval(savedSettings.garmin_sync_minutes);$('garminRecentCount').value=savedSettings.garmin_recent_count||25;setStravaSyncInterval(savedSettings.strava_sync_minutes);$('stravaRecentCount').value=savedSettings.strava_recent_count||25;applyActivityFocus(savedSettings.activity_focus,false);settingsDirty=false;updateSaveState()}$('settingsDialog').close()}
+for(const name of ['filterSpeedAnomalies','filterSpeedSmart','advancedData','watchFolder','garminSyncCustom','garminRecentCount','stravaSyncCustom','settingsActivityFocus','garminAutoSyncEnabled','stravaAutoSyncEnabled'])$(name).addEventListener('change',markSettingsDirty);
 $('garminSyncPreset').addEventListener('change',()=>{updateGarminCustomVisibility();markSettingsDirty()});
 $('garminSyncCustom').addEventListener('input',markSettingsDirty);
 $('stravaSyncPreset').addEventListener('change',()=>{updateStravaCustomVisibility();markSettingsDirty()});
@@ -10405,6 +10724,7 @@ function selectSettingsCategory(category,focus=false){
  $('settingsPanels').scrollTop=0;
  if(focus)selected.focus();
 }
+$('garminHistoryShortcut').addEventListener('click',()=>{activeSettingsCategory='imports';$('openSettings').click();});
 function updateSettingsNavOrientation(){
  $('settingsCategories').setAttribute('aria-orientation',window.innerWidth<=750?'horizontal':'vertical');
 }
@@ -10425,7 +10745,7 @@ settingsCategoryButtons.forEach((button,index)=>{
 $('openSettings').onclick=async()=>{
  if(prefTimer){clearTimeout(prefTimer);prefTimer=null;try{await enqueueAppearance(captureAppearance())}catch(e){console.warn('Preference save failed:',e.message)}}
  try{await prefSequence}catch(e){}
- try{const stored=await getJson('/api/settings');$('filterSpeedAnomalies').checked=stored.filter_speed_anomalies;$('filterSpeedSmart').checked=stored.filter_speed_smart;$('advancedData').checked=stored.advanced_data;$('settingsUnits').value=stored.display_units;$('watchFolder').value=stored.watch_folder||'';showSavedSpeedThreshold(stored.speed_threshold_mph);setGarminSyncInterval(stored.garmin_sync_minutes);$('garminRecentCount').value=stored.garmin_recent_count||25;setStravaSyncInterval(stored.strava_sync_minutes);$('stravaRecentCount').value=stored.strava_recent_count||25;$('settingsActivityFocus').value=stored.activity_focus||'cycling';savedSettings=stored;applyAppearance(stored.appearance)}
+ try{const stored=await getJson('/api/settings');$('filterSpeedAnomalies').checked=stored.filter_speed_anomalies;$('filterSpeedSmart').checked=stored.filter_speed_smart;$('advancedData').checked=stored.advanced_data;$('settingsUnits').value=stored.display_units;$('watchFolder').value=stored.watch_folder||'';showSavedSpeedThreshold(stored.speed_threshold_mph);$('garminAutoSyncEnabled').checked=stored.garmin_auto_sync_enabled!==false;$('stravaAutoSyncEnabled').checked=stored.strava_auto_sync_enabled!==false;setGarminSyncInterval(stored.garmin_sync_minutes);$('garminRecentCount').value=stored.garmin_recent_count||25;setStravaSyncInterval(stored.strava_sync_minutes);$('stravaRecentCount').value=stored.strava_recent_count||25;$('settingsActivityFocus').value=stored.activity_focus||'cycling';savedSettings=stored;applyAppearance(stored.appearance)}
  catch(e){savedSettings=captureSettings();showSettingsStatus('Could not verify saved preferences: '+e.message,true)}
  settingsDirty=false;settingsSaving=false;settingsSaveError=null;settingsVerifiedJustNow=false;updateSaveState();$('settingsStatus').textContent='';$('settingsDialog').showModal();selectSettingsCategory(activeSettingsCategory);updateAnomalySummary();refreshWatchFolderStatus();refreshGarminPersonalStatus();refreshStravaBrowserStatus();checkForUpdates();
  try{const d=await getJson('/api/system');$('dataFolder').textContent=d.data_directory;$('dataFile').textContent=d.database;$('installedVersion').textContent=d.version}catch(e){showSettingsStatus('Could not read local storage path: '+e.message,true)}
@@ -10438,7 +10758,7 @@ $('saveSettings').onclick=async()=>{if(settingsSaving)return;settingsSaveError=n
  clearTimeout(prefTimer);const payload=captureSettings();const response=await fetch('/api/settings',{method:'POST',headers:{'X-LibreHeatmaps-Token':TOKEN,'Content-Type':'application/json'},body:JSON.stringify(payload),cache:'no-store'});
  const result=await response.json();if(!response.ok)throw Error(result.error||'Could not save settings');
  const verified=await getJson('/api/settings');if(JSON.stringify(verified)!==JSON.stringify(result))throw Error('Saved settings could not be verified; please retry');
- savedSettings=verified;settingsDirty=false;settingsVerifiedJustNow=true;applyAppearance(verified.appearance);applyActivityFocus(verified.activity_focus);$('units').value=verified.display_units;$('watchFolder').value=verified.watch_folder||'';showSavedSpeedThreshold(verified.speed_threshold_mph);setGarminSyncInterval(verified.garmin_sync_minutes);$('garminRecentCount').value=verified.garmin_recent_count||25;setStravaSyncInterval(verified.strava_sync_minutes);$('stravaRecentCount').value=verified.strava_recent_count||25;refreshWatchFolderStatus();showSettingsStatus('Settings saved, verified, and applied on this computer.');$('anomalyStatus').textContent='Saved speed filters are active in Statistics and Analytics. Original activity records remain unchanged.';await updateAnomalySummary();if($('statsDialog').open)await refreshInsights();
+ savedSettings=verified;settingsDirty=false;settingsVerifiedJustNow=true;applyAppearance(verified.appearance);applyActivityFocus(verified.activity_focus);$('units').value=verified.display_units;$('watchFolder').value=verified.watch_folder||'';showSavedSpeedThreshold(verified.speed_threshold_mph);$('garminAutoSyncEnabled').checked=verified.garmin_auto_sync_enabled!==false;$('stravaAutoSyncEnabled').checked=verified.strava_auto_sync_enabled!==false;setGarminSyncInterval(verified.garmin_sync_minutes);$('garminRecentCount').value=verified.garmin_recent_count||25;setStravaSyncInterval(verified.strava_sync_minutes);$('stravaRecentCount').value=verified.strava_recent_count||25;refreshWatchFolderStatus();showSettingsStatus('Settings saved, verified, and applied on this computer.');$('anomalyStatus').textContent='Saved speed filters are active in Statistics and Analytics. Original activity records remain unchanged.';await updateAnomalySummary();if($('statsDialog').open)await refreshInsights();
  }catch(e){settingsSaveError='Save could not be confirmed. Please retry.';settingsDirty=true;showSettingsStatus('Settings verification failed: '+e.message,true)}finally{settingsSaving=false;updateSaveState()}};
 $('resetAppearance').onclick=()=>{applyAppearance({mode:'dark',online:true,palette:'classic',routes:true,heat:true,radius:5,definition:78,intensity:120,opacity:84,bike_routes:true,bike_tint_color:"#54dc96"});markSettingsDirty();showSettingsStatus('Defaults previewed. Select Save settings to keep them.')};
 async function protectedAction(endpoint){const response=await fetch(endpoint,{method:'POST',headers:{'X-LibreHeatmaps-Token':TOKEN},cache:'no-store'});let data={};try{data=await response.json()}catch(e){}if(!response.ok)throw Error(data.error||('Request failed: '+response.status));return data}
@@ -10732,6 +11052,7 @@ function dataFormat(key,val){if(val===null||val===undefined||val==='')return '�
  case 'training_stress_score':return nice(val,1)+' TSS';
  case 'intensity_factor':return nice(val,2);
  case 'point_count':return nice(val);
+ case 'day':return lhUSDate(val);
  default:return String(val)
 }}
 async function loadDataTable(){if(!$('statsDialog').open||$('statsData').hidden)return;
@@ -10860,7 +11181,7 @@ lhInstallHelp();
 
 let timeMachineActive=false,timeMachineYear=0,timeMachineMonth=0,timeMachineMode='through';
 
-let compareLoaded=[],compareFetchSerial=0,compareLoading=false;
+let compareLoaded=[],compareFetchSerial=0,compareLoading=false,compareCurrentPair=null;
 function renderCompareOptions(){
  for(const key of ['compareFirst','compareSecond']){
   const node=$(key),old=node.value,selected=node.selectedOptions[0],oldLabel=selected?.textContent||'';
@@ -10868,7 +11189,7 @@ function renderCompareOptions(){
   if(old&&!compareLoaded.some(r=>String(r.id)===old)){
    const pinned=document.createElement('option');pinned.value=old;pinned.textContent=oldLabel;node.append(pinned)
   }
-  for(const r of compareLoaded){const option=document.createElement('option');option.value=r.id;option.textContent=[r.day,r.name,distanceLabel(r.distance_m)].filter(Boolean).join(' · ');node.append(option)}
+  for(const r of compareLoaded){const option=document.createElement('option');option.value=r.id;option.textContent=[lhUSDate(r.day),r.name,distanceLabel(r.distance_m)].filter(Boolean).join(' · ');node.append(option)}
   if(old)node.value=old;
   else if(key==='compareFirst'&&compareLoaded[0])node.value=String(compareLoaded[0].id);
   else if(key==='compareSecond'&&compareLoaded[1])node.value=String(compareLoaded[1].id);
@@ -10929,17 +11250,18 @@ function drawCompare(a,b){
  });
  c.font='bold 13px system-ui';c.fillStyle='#FAF0CA';c.fillText('● First ride',18,66);c.fillStyle='#F4D35E';c.fillText('● Second ride',147,66)
 }
-async function compareRides(){const first=$('compareFirst').value,second=$('compareSecond').value;if(!first||!second||first===second){$('compareStatus').textContent='Choose two different rides.';return}try{$('compareStatus').textContent='Loading both local GPS routes…';const [a,b]=await Promise.all([getJson('/api/activity?id='+first),getJson('/api/activity?id='+second)]);drawCompare(a,b);compareRenderMetrics(a,b);$('compareStatus').textContent='First: '+a.name+' · Second: '+b.name+' · Numbers are directly recorded or derived from saved activity summaries; more is not always better.';await loadCompareTraces(a,b)}catch(e){$('compareStatus').textContent='Comparison unavailable: '+e.message}}
+async function compareRides(){const first=$('compareFirst').value,second=$('compareSecond').value;if(!first||!second||first===second){$('compareStatus').textContent='Choose two different rides.';return}try{$('compareStatus').textContent='Loading both local GPS routes…';const [a,b]=await Promise.all([getJson('/api/activity?id='+first),getJson('/api/activity?id='+second)]);drawCompare(a,b);compareCurrentPair=[a,b];compareRenderMetrics(a,b);$('compareStatus').textContent='First: '+a.name+' · Second: '+b.name+' · Numbers are directly recorded or derived from saved activity summaries; more is not always better.';await loadCompareTraces(a,b)}catch(e){$('compareStatus').textContent='Comparison unavailable: '+e.message}}
 $('compareLoad').onclick=compareRides;
 const compareColors=['#d18aff','#ffaf6d'];
+const comparePlotInsets={left:105,right:17};
 let compareTelemetry=[null,null],compareTrace=null;
 const compareMeasure={speed_mps:['Speed','speed',3],heart_rate_bpm:['Heart rate','bpm',4],power_w:['Power','W',5],cadence_rpm:['Cadence','rpm',6],altitude_m:['Elevation','height',8],temp_c:['Temperature','temp',7]};
 function compareValue(value,kind){if(!Number.isFinite(value))return '—';const miles=$('units').value==='mi';if(kind==='speed')return nice(value*(miles?2.236936:3.6),1)+(miles?' mph':' km/h');if(kind==='height')return nice(value*(miles?3.28084:1),0)+(miles?' ft':' m');if(kind==='temp')return nice(miles?value*9/5+32:value,1)+(miles?' °F':' °C');if(kind==='bpm')return nice(value,0)+' bpm';if(kind==='W')return nice(value,0)+' W';if(kind==='rpm')return nice(value,0)+' rpm';if(kind==='seconds')return timeLabel(value);if(kind==='distance')return distanceLabel(value);return nice(value,1)}
 function compareDifference(a,b,kind){if(!Number.isFinite(a)||!Number.isFinite(b))return 'Not comparable';let difference=b-a;const unit=kind==='seconds'?' min':kind==='distance'?($('units').value==='mi'?' mi':' km'):kind==='speed'?($('units').value==='mi'?' mph':' km/h'):kind==='height'?($('units').value==='mi'?' ft':' m'):kind==='temp'?($('units').value==='mi'?' °F':' °C'):kind==='bpm'?' bpm':kind==='W'?' W':' rpm';const factor=kind==='seconds'?1/60:kind==='distance'?($('units').value==='mi'?1/1609.344:.001):kind==='height'&&$('units').value==='mi'?3.28084:kind==='speed'?($('units').value==='mi'?2.236936:3.6):kind==='temp'?1.8:1;return(difference>0?'+':'')+nice(difference*factor,(kind==='distance'||kind==='speed'||kind==='temp')?1:0)+unit+(a>0?' ('+(difference>0?'+':'')+nice(difference/a*100,1)+'%)':'')}
 function compareRenderMetrics(a,b){const rows=[['Distance',a.distance_m,b.distance_m,'distance'],['Moving time',a.moving_seconds,b.moving_seconds,'seconds'],['Average speed',a.avg_speed,b.avg_speed,'speed'],['Peak speed',a.max_speed,b.max_speed,'speed'],['Elevation gain',a.elevation_m,b.elevation_m,'height'],['Average power',a.avg_power,b.avg_power,'W'],['Heart rate',a.avg_heart_rate,b.avg_heart_rate,'bpm'],['Cadence',a.avg_cadence,b.avg_cadence,'rpm']];const root=$('compareMetrics');root.replaceChildren();const labels=document.createElement('div');labels.className='v121-compare-metric-row v121-compare-header';for(const value of ['Measurement','First ride','Second ride','Change (second − first)']){const h=document.createElement('span');h.textContent=value;labels.append(h)}root.append(labels);for(const [label,one,two,kind] of rows){const row=document.createElement('div');row.className='v121-compare-metric-row';const items=[label,compareValue(one,kind),compareValue(two,kind),compareDifference(one,two,kind)];items.forEach((v,i)=>{const cell=document.createElement('span');cell.textContent=v;if(i===1)cell.className='v121-a';if(i===2)cell.className='v121-b';row.append(cell)});root.append(row)}}
 function compareTraceData(data,index){const samples=data?.samples||[];if(samples.length<2)return null;const first=samples[0]?.[0],last=samples[samples.length-1]?.[0];if(!Number.isFinite(first)||!Number.isFinite(last)||last<=first)return null;const bins=Array.from({length:100},()=>[]);for(const point of samples){const t=point[0],v=point[index];if(!Number.isFinite(t)||!Number.isFinite(v))continue;const k=Math.max(0,Math.min(99,Math.floor((t-first)/(last-first)*100)));bins[k].push(v)}return bins.map(values=>values.length?values.reduce((a,b)=>a+b,0)/values.length:null)}
-function renderCompareTrace(){const canvas=$('compareTrendCanvas'),context=canvas.getContext('2d'),metric=$('compareTrendMetric').value;if(!metric||!compareMeasure[metric]){canvas.hidden=true;$('compareTrendStatus').textContent='Timestamped sensor traces are not available for these activities.';return}canvas.hidden=false;const [label,kind,index]=compareMeasure[metric],series=compareTelemetry.map(x=>compareTraceData(x,index));compareTrace={series,kind,label};const w=Math.max(260,canvas.clientWidth||600),h=Math.max(180,canvas.clientHeight||225),scale=Math.min(2,devicePixelRatio||1);canvas.width=Math.round(w*scale);canvas.height=Math.round(h*scale);context.setTransform(scale,0,0,scale,0,0);context.clearRect(0,0,w,h);const all=series.flat().filter(Number.isFinite);if(!all.length){$('compareTrendStatus').textContent='No '+label.toLowerCase()+' readings to compare.';return}let low=Math.min(...all),high=Math.max(...all),padding=(high-low)*.09||1;low-=padding;high+=padding;const left=52,right=w-17,top=17,bottom=h-33;context.font='12px system-ui';context.fillStyle='#DDE6E5';context.strokeStyle='#4D6C86';context.lineWidth=1;for(let n=0;n<=3;n++){const y=top+(bottom-top)*n/3;context.beginPath();context.moveTo(left,y);context.lineTo(right,y);context.stroke();context.fillText(nice(high-(high-low)*n/3,0),8,y+4)}for(let n=0;n<=4;n++){const x=left+(right-left)*n/4;context.fillText(n*25+'%',x-12,h-10)}series.forEach((values,k)=>{context.strokeStyle=compareColors[k];context.lineWidth=2.5;context.lineCap='round';context.lineJoin='round';context.beginPath();let open=false;values.forEach((v,i)=>{if(!Number.isFinite(v)){open=false;return}const x=left+(right-left)*i/99,y=bottom-(v-low)/(high-low)*(bottom-top);if(!open){context.moveTo(x,y);open=true}else context.lineTo(x,y)});context.stroke()});$('compareTrendStatus').textContent='Comparing '+label.toLowerCase()+' through elapsed activity progress. Purple is the first ride; orange is the second. Missing readings are not estimated.'}
-function compareInspectTrace(event){if(!compareTrace)return;const canvas=$('compareTrendCanvas'),rect=canvas.getBoundingClientRect(),w=canvas.clientWidth||rect.width;const pos=Math.max(0,Math.min(99,Math.round((event.clientX-rect.left-52)/(w-69)*99)));const values=compareTrace.series.map(a=>a?.[pos]);$('compareTrendStatus').textContent=(pos+1)+'% of activity · First: '+compareValue(values[0],compareTrace.kind)+' · Second: '+compareValue(values[1],compareTrace.kind)}
+function renderCompareTrace(){const canvas=$('compareTrendCanvas'),context=canvas.getContext('2d'),metric=$('compareTrendMetric').value;if(!metric||!compareMeasure[metric]){canvas.hidden=true;$('compareTrendStatus').textContent='Timestamped sensor traces are not available for these activities.';return}canvas.hidden=false;const [label,kind,index]=compareMeasure[metric],series=compareTelemetry.map(x=>compareTraceData(x,index));compareTrace={series,kind,label};const w=Math.max(260,canvas.clientWidth||600),h=Math.max(180,canvas.clientHeight||225),scale=Math.min(2,devicePixelRatio||1);canvas.width=Math.round(w*scale);canvas.height=Math.round(h*scale);context.setTransform(scale,0,0,scale,0,0);context.clearRect(0,0,w,h);const all=series.flat().filter(Number.isFinite);if(!all.length){$('compareTrendStatus').textContent='No '+label.toLowerCase()+' readings to compare.';return}let low=Math.min(...all),high=Math.max(...all),padding=(high-low)*.09||1;low-=padding;high+=padding;const left=comparePlotInsets.left,right=w-comparePlotInsets.right,top=17,bottom=h-33;context.font='12px system-ui';context.fillStyle='#DDE6E5';context.strokeStyle='#4D6C86';context.lineWidth=1;context.textAlign='right';for(let n=0;n<=3;n++){const y=top+(bottom-top)*n/3;context.beginPath();context.moveTo(left,y);context.lineTo(right,y);context.stroke();context.fillText(compareValue(high-(high-low)*n/3,kind),left-9,y+4)}context.textAlign='left';for(let n=0;n<=4;n++){const x=left+(right-left)*n/4;context.fillText(n*25+'%',x-12,h-10)}series.forEach((values,k)=>{if(!Array.isArray(values))return;context.strokeStyle=compareColors[k];context.lineWidth=2.5;context.lineCap='round';context.lineJoin='round';context.beginPath();let open=false;values.forEach((v,i)=>{if(!Number.isFinite(v)){open=false;return}const x=left+(right-left)*i/99,y=bottom-(v-low)/(high-low)*(bottom-top);if(!open){context.moveTo(x,y);open=true}else context.lineTo(x,y)});context.stroke()});$('compareTrendStatus').textContent='Comparing '+label.toLowerCase()+' through elapsed activity progress. Purple is the first ride; orange is the second. Missing readings are not estimated.'}
+function compareInspectTrace(event){if(!compareTrace)return;const canvas=$('compareTrendCanvas'),rect=canvas.getBoundingClientRect(),w=canvas.clientWidth||rect.width;const {left,right}=comparePlotInsets,pos=Math.max(0,Math.min(99,Math.round((event.clientX-rect.left-left)/Math.max(1,w-left-right)*99)));const values=compareTrace.series.map(a=>a?.[pos]);$('compareTrendStatus').textContent=(pos+1)+'% of activity · First: '+compareValue(values[0],compareTrace.kind)+' · Second: '+compareValue(values[1],compareTrace.kind)}
 $('compareTrendMetric').onchange=renderCompareTrace;
 $('compareTrendCanvas').addEventListener('pointermove',compareInspectTrace);
 $('compareTrendCanvas').addEventListener('pointerdown',compareInspectTrace);
@@ -10948,13 +11270,13 @@ async function loadCompareTraces(a,b){const serial=++compareTraceSerial;const tr
 
 let currentYearbook=null;
 async function loadYearbook(){try{const years=(await getJson('/api/timeline?focus='+encodeURIComponent(activityFocus))).years;const select=$('yearbookYear'),old=select.value;select.replaceChildren();for(const r of years.slice().reverse()){const option=document.createElement('option');option.value=r.year;option.textContent=r.year;select.append(option)}if(old)select.value=old;await refreshYearbook()}catch(e){$('yearbookStatus').textContent=e.message}}
-async function refreshYearbook(){const year=$('yearbookYear').value;if(!year)return;try{const r=await getJson('/api/yearbook?year='+year+'&focus='+encodeURIComponent(activityFocus));currentYearbook=r;const labels=[['Activities',nice(r.activities)],['Distance',distanceLabel(r.distance_m)],['Moving time',timeLabel(r.moving_seconds)],['Active days',nice(r.active_days)],['Elevation gain',nice(r.elevation_m)+' m'],...(activityFocus==='foot'?[]:[['Most-used bike',r.top_bike||'Not recorded']])];const root=$('yearbookMetrics');root.replaceChildren();for(const [label,value] of labels){const el=document.createElement('div');el.className='metric';const strong=document.createElement('strong');strong.textContent=value;const span=document.createElement('span');span.textContent=label;el.append(strong,span);root.append(el)}$('yearbookDetails').replaceChildren();const p=document.createElement('p');p.textContent=r.longest?(activityFocus==='foot'?'Longest activity: ':'Longest ride: ')+r.longest.name+' ('+distanceLabel(r.longest.distance_m)+') · Most active month: '+(r.top_month||'Unknown'):'No recorded activities this year.';$('yearbookDetails').append(p);if(r.longest){const btn=document.createElement('button');btn.textContent=activityFocus==='foot'?'Preview longest activity':'Preview longest ride';btn.onclick=()=>openRidePreview(r.longest.id);$('yearbookDetails').append(btn)}$('yearbookStatus').textContent='Year summary calculated from your local activity database.'}catch(e){$('yearbookStatus').textContent=e.message}}
+async function refreshYearbook(){const year=$('yearbookYear').value;if(!year)return;try{const r=await getJson('/api/yearbook?year='+year+'&focus='+encodeURIComponent(activityFocus));currentYearbook=r;const labels=[['Activities',nice(r.activities)],['Distance',distanceLabel(r.distance_m)],['Moving time',timeLabel(r.moving_seconds)],['Active days',nice(r.active_days)],['Elevation gain',nice(r.elevation_m)+' m'],...(activityFocus==='foot'?[]:[['Most-used bike',r.top_bike||'Not recorded']])];const root=$('yearbookMetrics');root.replaceChildren();for(const [label,value] of labels){const el=document.createElement('div');el.className='metric';const strong=document.createElement('strong');strong.textContent=value;const span=document.createElement('span');span.textContent=label;el.append(strong,span);root.append(el)}$('yearbookDetails').replaceChildren();const p=document.createElement('p');p.textContent=r.longest?(activityFocus==='foot'?'Longest activity: ':'Longest ride: ')+r.longest.name+' ('+distanceLabel(r.longest.distance_m)+') · Most active month: '+(r.top_month?lhUSMonth(r.top_month):'Unknown'):'No recorded activities this year.';$('yearbookDetails').append(p);if(r.longest){const btn=document.createElement('button');btn.textContent=activityFocus==='foot'?'Preview longest activity':'Preview longest ride';btn.onclick=()=>openRidePreview(r.longest.id);$('yearbookDetails').append(btn)}$('yearbookStatus').textContent='Year summary calculated from your local activity database.'}catch(e){$('yearbookStatus').textContent=e.message}}
 $('yearbookYear').onchange=refreshYearbook;$('yearbookMap').onclick=async()=>{if(!currentYearbook?.activities)return;$('statsDialog').close();await lhLoadTimeLens();$('timeLensYear').value=String(currentYearbook.year);$('timeLensMonth').value='0';$('timeLensMode').value='year';lhApplyTimeLens();lhTimeCollapsed&&lhSetTimeCollapsed(false);$('timeLensYear').focus()};
 $('yearbookExport').onclick=()=>{const r=currentYearbook;if(!r?.activities)return alert('Choose a year with recorded activities.');const canvas=document.createElement('canvas');canvas.width=1400;canvas.height=900;const c=canvas.getContext('2d');const g=c.createLinearGradient(0,0,1400,900);g.addColorStop(0,'#0D3B66');g.addColorStop(1,'#082741');c.fillStyle=g;c.fillRect(0,0,1400,900);c.fillStyle='#F4D35E';c.font='bold 70px system-ui';c.fillText('LibreHeatmaps · '+r.year,75,140);c.fillStyle='#FAF0CA';c.font='27px system-ui';c.fillText('Your year in review · Activity data stays yours',76,195);const cells=[['Activities',nice(r.activities)],['Distance',distanceLabel(r.distance_m)],['Moving time',timeLabel(r.moving_seconds)],['Active days',nice(r.active_days)],['Elevation gain',nice(r.elevation_m)+' m'],...(activityFocus==='foot'?[]:[['Favorite bike',r.top_bike||'Not recorded']])];cells.forEach(([k,v],i)=>{const x=80+(i%2)*640,y=260+Math.floor(i/2)*180;c.fillStyle='#164A74';c.fillRect(x,y,600,147);c.fillStyle='#FFF7DE';c.font='bold 42px system-ui';c.fillText(v.slice(0,26),x+24,y+68);c.font='24px system-ui';c.fillStyle='#D0DDE6';c.fillText(k,x+24,y+111)});canvas.toBlob(b=>{if(!b)return;const url=URL.createObjectURL(b),a=document.createElement('a');a.href=url;a.download='LibreHeatmaps-Yearbook-'+r.year+'.png';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)},'image/png')};
 
 async function duplicateRequest(payload){const response=await fetch('/api/duplicates/action',{method:'POST',headers:{'X-LibreHeatmaps-Token':TOKEN,'Content-Type':'application/json'},body:JSON.stringify(payload),cache:'no-store'});const data=await response.json();if(!response.ok)throw Error(data.error||'Duplicate action failed');return data}
 let duplicateBusy=false;
-async function refreshDuplicateReview(){const status=$('duplicateStatus'),root=$('duplicatePairs'),archive=$('duplicateArchive');if(duplicateBusy)return;duplicateBusy=true;$('scanDuplicates').disabled=true;status.textContent='Checking timestamped route recordings locally…';try{const result=await getJson('/api/duplicates');root.replaceChildren();archive.replaceChildren();status.textContent=result.pairs.length+' high-confidence potential pairs and '+(result.combined_sources||[]).length+' combined multi-source rides. '+(result.truncated?'Showing the first 250 pairs. ':'')+'Nothing changes until you choose and save. '+(result.warning||''); for(const pair of result.pairs){const section=document.createElement('div');section.className='v121-duplicate-card';const heading=document.createElement('strong');heading.textContent=pair.first.day+' · '+distanceLabel(pair.first.distance_m)+' · route deviation ~'+pair.median_route_offset_m+' m';section.append(heading);const opts=document.createElement('div');opts.className='v121-duplicate-options';const name='keep-'+pair.first.id+'-'+pair.second.id;const preferred=[pair.first,pair.second].sort((a,b)=>(b.richness-a.richness)||(b.telemetry_count-a.telemetry_count)||(b.points-a.points))[0].id;for(const ride of [pair.first,pair.second]){const label=document.createElement('label'),radio=document.createElement('input'),copy=document.createElement('span');radio.type='radio';radio.name=name;radio.value=ride.id;radio.checked=ride.id===preferred;copy.textContent=ride.name+' · '+ride.filename+' · '+ride.points.toLocaleString()+' GPS points · '+ride.richness+' sensor channels';if(ride.id===preferred){const hint=document.createElement('small');hint.textContent='Suggested keeper';copy.append(document.createTextNode(' · '),hint)}label.append(radio,copy);const row=document.createElement('div');row.className='v121-duplicate-choice';const previewButton=document.createElement('button');previewButton.type='button';previewButton.textContent='Preview route';previewButton.onclick=()=>openRidePreview(ride.id);row.append(label,previewButton);opts.append(row)}section.append(opts);const action=document.createElement('button');action.type='button';action.textContent='Combine source recordings';action.onclick=async()=>{const keep=Number(section.querySelector('input:checked')?.value),remove=keep===pair.first.id?pair.second.id:pair.first.id;const chosen=keep===pair.first.id?pair.first:pair.second,removed=remove===pair.first.id?pair.first:pair.second;if(!confirm('Keep "'+chosen.name+'" and archive "'+removed.name+'"?\n\nThe archived copy can be restored from this screen. Original source files on disk are not affected.'))return;action.disabled=true;try{await duplicateRequest({action:'archive',keep_id:keep,remove_id:remove});await refreshStats(true);await refreshDuplicateReview()}catch(e){status.textContent='Could not archive: '+e.message;action.disabled=false}};section.append(action);root.append(section)}if(result.archived.length){const title=document.createElement('h4');title.textContent='Archived recordings · available to restore';archive.append(title);for(const item of result.archived){const row=document.createElement('div');row.className='v121-archived-row';const text=document.createElement('span');text.textContent=item.name+' · '+item.archived_at;const restore=document.createElement('button');restore.type='button';restore.textContent='Restore';restore.onclick=async()=>{if(!confirm('Restore '+item.name+' to the active library?'))return;restore.disabled=true;try{await duplicateRequest({action:'restore',archive_id:item.id});await refreshStats(true);await refreshDuplicateReview()}catch(e){status.textContent='Could not restore: '+e.message;restore.disabled=false}};row.append(text,restore);archive.append(row)}}else{const p=document.createElement('p');p.className='muted';p.textContent='No archived duplicates to restore.';archive.append(p)}}catch(e){status.textContent='Duplicate scan unavailable: '+e.message}finally{duplicateBusy=false;$('scanDuplicates').disabled=false}}
+async function refreshDuplicateReview(){const status=$('duplicateStatus'),root=$('duplicatePairs'),archive=$('duplicateArchive');if(duplicateBusy)return;duplicateBusy=true;$('scanDuplicates').disabled=true;status.textContent='Checking timestamped route recordings locally…';try{const result=await getJson('/api/duplicates');root.replaceChildren();archive.replaceChildren();status.textContent=result.pairs.length+' high-confidence potential pairs and '+(result.combined_sources||[]).length+' combined multi-source rides. '+(result.truncated?'Showing the first 250 pairs. ':'')+'Nothing changes until you choose and save. '+(result.warning||''); for(const pair of result.pairs){const section=document.createElement('div');section.className='v121-duplicate-card';const heading=document.createElement('strong');heading.textContent=lhUSDate(pair.first.day)+' · '+distanceLabel(pair.first.distance_m)+' · route deviation ~'+pair.median_route_offset_m+' m';section.append(heading);const opts=document.createElement('div');opts.className='v121-duplicate-options';const name='keep-'+pair.first.id+'-'+pair.second.id;const preferred=[pair.first,pair.second].sort((a,b)=>(b.richness-a.richness)||(b.telemetry_count-a.telemetry_count)||(b.points-a.points))[0].id;for(const ride of [pair.first,pair.second]){const label=document.createElement('label'),radio=document.createElement('input'),copy=document.createElement('span');radio.type='radio';radio.name=name;radio.value=ride.id;radio.checked=ride.id===preferred;copy.textContent=ride.name+' · '+ride.filename+' · '+ride.points.toLocaleString()+' GPS points · '+ride.richness+' sensor channels';if(ride.id===preferred){const hint=document.createElement('small');hint.textContent='Suggested keeper';copy.append(document.createTextNode(' · '),hint)}label.append(radio,copy);const row=document.createElement('div');row.className='v121-duplicate-choice';const previewButton=document.createElement('button');previewButton.type='button';previewButton.textContent='Preview route';previewButton.onclick=()=>openRidePreview(ride.id);row.append(label,previewButton);opts.append(row)}section.append(opts);const action=document.createElement('button');action.type='button';action.textContent='Combine source recordings';action.onclick=async()=>{const keep=Number(section.querySelector('input:checked')?.value),remove=keep===pair.first.id?pair.second.id:pair.first.id;const chosen=keep===pair.first.id?pair.first:pair.second,removed=remove===pair.first.id?pair.first:pair.second;if(!confirm('Keep "'+chosen.name+'" and archive "'+removed.name+'"?\n\nThe archived copy can be restored from this screen. Original source files on disk are not affected.'))return;action.disabled=true;try{await duplicateRequest({action:'archive',keep_id:keep,remove_id:remove});await refreshStats(true);await refreshDuplicateReview()}catch(e){status.textContent='Could not archive: '+e.message;action.disabled=false}};section.append(action);root.append(section)}if(result.archived.length){const title=document.createElement('h4');title.textContent='Archived recordings · available to restore';archive.append(title);for(const item of result.archived){const row=document.createElement('div');row.className='v121-archived-row';const text=document.createElement('span');text.textContent=item.name+' · '+lhUSDate(item.archived_at);const restore=document.createElement('button');restore.type='button';restore.textContent='Restore';restore.onclick=async()=>{if(!confirm('Restore '+item.name+' to the active library?'))return;restore.disabled=true;try{await duplicateRequest({action:'restore',archive_id:item.id});await refreshStats(true);await refreshDuplicateReview()}catch(e){status.textContent='Could not restore: '+e.message;restore.disabled=false}};row.append(text,restore);archive.append(row)}}else{const p=document.createElement('p');p.className='muted';p.textContent='No archived duplicates to restore.';archive.append(p)}}catch(e){status.textContent='Duplicate scan unavailable: '+e.message}finally{duplicateBusy=false;$('scanDuplicates').disabled=false}}
 
 let sourceReviewLoading=0;
 const sourceFieldGroups=[
@@ -11089,7 +11411,7 @@ function v123SourceValue(key,raw){
 const v123FieldLabels={name:'Activity name',sport:'Activity type',day:'Date',bike:'Bike',gear_id:'Gear ID',recorded_distance_m:'Recorded distance',moving_seconds:'Moving time',elapsed_seconds:'Elapsed time',elevation_m:'Elevation gain',avg_speed:'Average speed',max_speed:'Maximum speed',avg_heart_rate:'Average heart rate',avg_power:'Average power',calories_kcal:'Calories',avg_cadence:'Average cadence',max_cadence:'Maximum cadence',total_cycles:'Total cycles / strokes',max_power:'Maximum power',normalized_power:'Normalized power',training_stress_score:'Training stress',intensity_factor:'Intensity factor',max_heart_rate:'Maximum heart rate',avg_temp_c:'Average temperature',max_temp_c:'Maximum temperature',weather_temp_c:'Weather temperature',wind_speed_mps:'Wind speed',wind_gust_mps:'Wind gust',humidity_pct:'Humidity',weather_condition:'Weather condition'};
 function v123SourceSelection(root,group,options={}){
  const card=document.createElement('details');card.className='v121-duplicate-card v123-source-card';card.open=!!options.expanded;
- const title=document.createElement('summary');title.textContent=(group.day||'Unknown date')+' · '+group.name+' · '+group.sources.length+' available recordings';card.append(title);
+ const title=document.createElement('summary');title.textContent=(group.day?lhUSDate(group.day):'Unknown date')+' · '+group.name+' · '+group.sources.length+' available recordings';card.append(title);
  const intro=document.createElement('p');intro.className='muted';intro.textContent='Choose which recording supplies shared measurements. Measurements found in only one recording are added automatically. Your originals and manual edits are preserved.';card.append(intro);
  const context=document.createElement('div');context.className='lh-source-context';for(const src of group.sources){const chip=document.createElement('span');chip.className='lh-source-chip';chip.textContent=src.provider+' · '+src.label;context.append(chip)}card.append(context);
  const info=document.createElement('p');info.className='lh-source-help';info.textContent='Each selector lists actual recorded values and filenames. Keep current value means no replacement is made for that field. Changing a route or timestamped trace is optional; nothing is edited until Save.';card.append(info);
@@ -11241,7 +11563,7 @@ async function lhFocusRouteFromPlace(item,button){
 function lhPlaceResultRow(item){const row=document.createElement('div');row.className='lh-place-route';
   const b=document.createElement('button');b.type='button';b.className='lh-place-activity';
   const title=document.createElement('strong');title.textContent=item.name||'Untitled activity';
-  const detail=document.createElement('span');detail.textContent=[item.day||'Undated',item.sport||'Unknown',item.nearest_m+' m away'].join(' · ');
+  const detail=document.createElement('span');detail.textContent=[item.day?lhUSDate(item.day):'Undated',item.sport||'Unknown',item.nearest_m+' m away'].join(' · ');
   b.append(title,detail);b.title='Open activity details and recorded telemetry';b.addEventListener('click',()=>openRidePreview(item.id));
   const focus=document.createElement('button');focus.className='lh-place-focus';focus.type='button';focus.textContent='On map';
   focus.title='Show only this recorded GPS route on the main heatmap';focus.setAttribute('aria-label','Show '+(item.name||'Untitled activity')+' on map');
@@ -11377,10 +11699,11 @@ function elevationBuild(samples){
   while(b<points.length-1&&!points[b+1].gap&&points[b].dist-points[i].dist<20)b++;
   const run=points[b].dist-points[a].dist;points[i].grade=run>=5?100*(points[b].alt-points[a].alt)/run:null;
  }
+ elevationReconcilePasses(points);
  const max=1100;const stride=Math.max(1,Math.ceil(points.length/max));
- if(stride===1)return elevationReconcilePasses(points);
+ if(stride===1)return points;
  const reduced=[];for(let i=0;i<points.length;i++){if(i%stride===0||i===points.length-1||points[i].gap||points[i+1]?.gap)reduced.push(points[i])}
- return elevationReconcilePasses(reduced);
+ return reduced;
 }
  
  
@@ -11389,49 +11712,72 @@ function elevationBuild(samples){
  
 function elevationReconcilePasses(points){
  if(!points||points.length<4)return points||[];
- 
- 
- 
- const lat0=points.reduce((a,p)=>a+p.lat,0)/points.length;
+ const lat0=points[0].lat,lon0=points[0].lon;
  const mLat=111320,mLon=111320*Math.max(.15,Math.cos(lat0*Math.PI/180));
- const cell=9,grid=new Map(),key=(x,y)=>x+','+y;
+ const cell=24,radius=12,minSeparation=100,grid=new Map();
+ const key=(x,y)=>x+','+y;
+ const segments=[];
  for(let i=0;i<points.length;i++){
   const p=points[i];p.displayAlt=p.alt;p.displayLat=p.lat;p.displayLon=p.lon;
-  p._x=p.lon*mLon;p._y=p.lat*mLat;
-  p._cx=Math.floor(p._x/cell);p._cy=Math.floor(p._y/cell);
-  const previous=points[Math.max(0,i-1)],next=points[Math.min(points.length-1,i+1)];
-  const vx=(next.lon-previous.lon)*mLon,vy=(next.lat-previous.lat)*mLat,len=Math.hypot(vx,vy);
-  p._heading=len>.5?[vx/len,vy/len]:null;
-  const k=key(p._cx,p._cy);if(!grid.has(k))grid.set(k,[]);grid.get(k).push(i);
+  p._x=(p.lon-lon0)*mLon;p._y=(p.lat-lat0)*mLat;
  }
- 
- 
- 
  for(let i=0;i<points.length;i++){
-  const p=points[i],near=[];
-  for(let dx=-2;dx<=2;dx++)for(let dy=-2;dy<=2;dy++){
-   for(const j of grid.get(key(p._cx+dx,p._cy+dy))||[]){
-    const q=points[j];if(Math.abs(p.dist-q.dist)<60||Math.abs(i-j)<12)continue;
-    if(Math.abs(p.alt-q.alt)>15)continue;
-    if(p._heading&&q._heading&&Math.abs(p._heading[0]*q._heading[0]+p._heading[1]*q._heading[1])<.84)continue;
-    const d=Math.hypot(p._x-q._x,p._y-q._y);if(d>12)continue;
-    near.push({p:q,d});
-   }
-  }
-  if(!near.length)continue;
-  const closestPeer=near.sort((a,b)=>a.d-b.d)[0].p;
- 
- 
- 
-  p.displayAlt=(p.alt+closestPeer.alt)/2;
- 
- 
-  const closest=near.slice(0,4);
-  let sx=p._x*2,sy=p._y*2,sw=2;
-  for(const item of closest){const weight=Math.max(.15,1-item.d/14);sx+=item.p._x*weight;sy+=item.p._y*weight;sw+=weight}
-  p.displayLon=(sx/sw)/mLon;p.displayLat=(sy/sw)/mLat;
+  const p=points[i];
+  const prev=i>0&&!p.gap?points[i-1]:p;
+  const next=i+1<points.length&&!points[i+1].gap?points[i+1]:p;
+  const dx=next._x-prev._x,dy=next._y-prev._y,mag=Math.hypot(dx,dy);
+  p._heading=mag>1?[dx/mag,dy/mag]:null;
  }
- for(const p of points){delete p._x;delete p._y;delete p._cx;delete p._cy;delete p._heading}
+ for(let i=0;i<points.length-1;i++){
+  const a=points[i],b=points[i+1];if(b.gap)continue;
+  const dx=b._x-a._x,dy=b._y-a._y,len=Math.hypot(dx,dy);
+  if(len<2||len>300)continue;
+  const s={i,ax:a._x,ay:a._y,dx,dy,inv:1/(len*len),ux:dx/len,uy:dy/len};
+  const k=segments.push(s)-1;
+  const cx0=Math.floor((Math.min(a._x,b._x)-radius)/cell),cx1=Math.floor((Math.max(a._x,b._x)+radius)/cell);
+  const cy0=Math.floor((Math.min(a._y,b._y)-radius)/cell),cy1=Math.floor((Math.max(a._y,b._y)+radius)/cell);
+  for(let cx=cx0;cx<=cx1;cx++)for(let cy=cy0;cy<=cy1;cy++){
+   const address=key(cx,cy);if(!grid.has(address))grid.set(address,[]);grid.get(address).push(k);
+  }
+ }
+ const matches=new Array(points.length);
+ for(let i=0;i<points.length;i++){
+  const p=points[i];if(!p._heading)continue;
+  const candidates=grid.get(key(Math.floor(p._x/cell),Math.floor(p._y/cell)))||[];
+  let best=null;
+  const step=Math.max(1,Math.ceil(candidates.length/1600));
+  for(let k=0;k<candidates.length;k+=step){
+   const s=segments[candidates[k]],a=points[s.i],b=points[s.i+1];
+   if(Math.abs(i-s.i)<12||Math.abs(p.dist-(a.dist+b.dist)/2)<minSeparation)continue;
+   const alignment=p._heading[0]*s.ux+p._heading[1]*s.uy;
+   if(alignment>-.84)continue;
+   const t=Math.max(0,Math.min(1,((p._x-s.ax)*s.dx+(p._y-s.ay)*s.dy)*s.inv));
+   const matchX=s.ax+t*s.dx,matchY=s.ay+t*s.dy;
+   const separation=Math.hypot(p._x-matchX,p._y-matchY);
+   if(separation>radius)continue;
+   if(!best||separation<best.distance){best={segment:s.i,position:s.i+t,distance:separation,
+      alt:a.alt+(b.alt-a.alt)*t,x:matchX,y:matchY};}
+  }
+  matches[i]=best;
+ }
+ for(let i=0;i<points.length;i++){
+  const p=points[i],m=matches[i];if(!m)continue;
+  let sustained=false;
+  for(let offset=-3;offset<=3;offset++){
+   if(!offset)continue;
+   const j=i+offset;if(j<0||j>=points.length||!matches[j])continue;
+   const q=points[j],other=matches[j];
+   if(Math.abs(p.dist-q.dist)<15||Math.abs(p.dist-q.dist)>220)continue;
+   if((other.position-m.position)*offset>=-.15)continue;
+   if(Math.hypot(p._x-q._x,p._y-q._y)>230)continue;
+   sustained=true;break;
+  }
+  if(!sustained)continue;
+  p.displayAlt=(p.alt+m.alt)/2;
+  p.displayLon=(p._x+m.x)/(2*mLon)+lon0;
+  p.displayLat=(p._y+m.y)/(2*mLat)+lat0;
+ }
+ for(const p of points){delete p._x;delete p._y;delete p._heading}
  return points;
 }
 function elevationRouteYaw(points){
@@ -11525,7 +11871,7 @@ function elevationDrawing(){
   const u=x*Math.cos(ang)-y*Math.sin(ang),depth=x*Math.sin(ang)+y*Math.cos(ang);
   const floor=depth*Math.sin(tilt)*.73+.40;
  
-  const z=.085+((p.displayAlt??p.alt)-mn)/Math.max(1,mx-mn)*.29*elevationStretch;
+  const z=.085+((p.displayAlt??p.alt)-mn)/Math.max(30,mx-mn)*.29*elevationStretch;
   return {u,depth,ground:floor,peak:floor-z*Math.cos(tilt)};
  });
  const xs=projected.map(p=>p.u),ys=projected.flatMap(p=>[p.ground,p.peak]);
@@ -11725,194 +12071,6 @@ if(lhSpatialRail){
 }
 window.addEventListener('resize',()=>{if($('elevationDialog').open)elevationDrawing()});
 if(typeof ResizeObserver!=='undefined'){const geoResize=new ResizeObserver(()=>{if($('elevationDialog').open&&elevationTrace.length)lhElevationMapRefresh(true)});geoResize.observe($('elevationMapReference'))}
-
-
- 
- 
-const lhJourneyCanvas=$('lhJourneyCanvas');
-const lhJourneyContext=lhJourneyCanvas.getContext('2d',{alpha:false});
-const lhJourney={active:false,yaw:-37,pitch:42,zoom:1,panX:0,panY:0,height:1.3,supportOpacity:.25,selected:-1,screenSegments:[],pointer:null,dragged:false,top:false,detailed:false};
-const lhJourneyClamp=(v,lo,hi)=>Math.max(lo,Math.min(hi,v));
- 
-function lhJourneyColor(t){
- const stops=(PALETTES[$('palette').value]||PALETTES.classic).colors;
- const x=lhJourneyClamp(t,0,1)*(stops.length-1),i=Math.min(stops.length-2,Math.floor(x)),f=x-i;
- const rgb=s=>[1,3,5].map(k=>parseInt(s.slice(k,k+2),16));
- const a=rgb(stops[i]),b=rgb(stops[i+1]);
- return `rgb(${a.map((v,k)=>Math.round(v+(b[k]-v)*f)).join(',')})`;
-}
-function lhJourneyCompassUpdate(){
- const yaw=((lhJourney.yaw%360)+360)%360;
- const heading=((360-yaw)%360);
- const dirs=['N','NE','E','SE','S','SW','W','NW'];
- const direction=dirs[Math.round(heading/45)%8];
- $('lhJourneyCompassDial').style.transform=`rotate(${lhJourney.yaw}deg)`;
- $('lhJourneyBearing').textContent=`${String(Math.round(heading)).padStart(3,'0')}° ${direction}`;
- $('lhJourneyCompass').setAttribute('aria-label',`Compass rose. View heading ${Math.round(heading)} degrees ${direction}. Click to align north up.`);
-}
-function lhJourneySelectionInfo(segment){
- if(!segment){$('lhJourneyInspectCount').textContent='Select a route segment';$('lhJourneyInspectMessage').textContent='Height and color both represent recorded visits. Click a raised route to inspect its passage count.';return;}
- $('lhJourneyInspectCount').textContent=`${Math.round(segment.visits).toLocaleString()} recorded passages`;
- $('lhJourneyInspectMessage').textContent='A local travel-frequency count for this route segment, not altitude or elevation gain.';
-}
-function lhJourneySetButtons(){
- $('lhJourneyTop').setAttribute('aria-pressed',String(lhJourney.top));
- $('lhJourneyOrbit').setAttribute('aria-pressed',String(!lhJourney.top));
-}
-function lhJourneyResetView(){
- Object.assign(lhJourney,{yaw:-37,pitch:42,zoom:1,panX:0,panY:0,height:1.3,supportOpacity:.25,selected:-1,top:false});
- $('lhJourneyHeight').value='1.3';$('lhJourneySupport').value='0.25';$('lhJourneySupportValue').textContent='25%';lhJourneySetButtons();lhJourneyDraw();
-}
-function lhJourneyOpen(){
- lhJourney.active=true;$('lhJourneySpace').hidden=false;
- lhJourneyResetView();
- 
- if(state.known&&(!state.data?.segments?.length))scheduleData(0);
- requestAnimationFrame(()=>requestAnimationFrame(lhJourneyDraw));
-}
-function lhJourneyClose(){
- lhJourney.active=false;$('lhJourneySpace').hidden=true;
- $('lhJourneyEnter').focus({preventScroll:true});
-}
-function lhJourneyScene(w,h){
- const dataset=state.data||{},segments=Array.isArray(dataset.segments)?dataset.segments:[],step=Number(dataset.step)||1;
- const v=viewport(),extent=Math.max(100,v.w,v.h),cx=v.left+v.w/2,cy=v.top+v.h/2;
- const extracted=[];const cap=3400,stride=Math.max(1,Math.ceil(segments.length/cap));
- for(let i=0;i<segments.length;i+=stride){
-  const segment=segments[i];if(!segment||segment.length<5)continue;
-  const [a,b,c,d,n0,n1=n0]=segment;
-  if(![a,b,c,d,n0,n1].every(Number.isFinite))continue;
-  const mx=(a+c)*step/2,my=(b+d)*step/2;
-  if(mx<v.left-v.w*.23||mx>v.left+v.w*1.23||my<v.top-v.h*.23||my>v.top+v.h*1.23)continue;
-  const visits=Math.max(0,(n0+n1)*.5),peak=Math.max(1,dataset.peak||1);
-  const z=lhJourneyClamp(Math.log1p(visits)/Math.log1p(peak),0,1);
-  extracted.push({index:i,ax:(a*step-cx)/extent*2.2,ay:(b*step-cy)/extent*2.2,bx:(c*step-cx)/extent*2.2,by:(d*step-cy)/extent*2.2,z,visits});
- }
- const ang=lhJourney.yaw*Math.PI/180,rad=lhJourney.pitch*Math.PI/180;
- const cos=Math.cos(ang),sin=Math.sin(ang),depth=lhJourney.top?1:Math.sin(rad),heightFactor=lhJourney.top?0:lhJourney.height;
- const scale=Math.min(w*.38,h*.55)*lhJourney.zoom;
- function point(x,y,z=0){
-  const side=x*cos-y*sin,back=x*sin+y*cos;
-  return {x:w/2+side*scale+lhJourney.panX,y:h*.58+back*scale*depth-z*scale*.38*heightFactor+lhJourney.panY,depth:back};
- }
- return {segments:extracted,point,scale};
-}
-function lhJourneyDraw(){
- if(!lhJourney.active)return;
- const canvas=lhJourneyCanvas,c=lhJourneyContext;if(!c)return;lhJourneyCompassUpdate();
- const w=Math.max(300,Math.round(canvas.clientWidth||650)),h=Math.max(250,Math.round(canvas.clientHeight||440)),dpr=Math.min(2,window.devicePixelRatio||1);
- if(canvas.width!==Math.round(w*dpr)||canvas.height!==Math.round(h*dpr)){canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr)}
- c.setTransform(dpr,0,0,dpr,0,0);
- const sky=c.createLinearGradient(0,0,0,h);sky.addColorStop(0,'#0B2F4E');sky.addColorStop(1,'#091E34');c.fillStyle=sky;c.fillRect(0,0,w,h);
- const scene=lhJourneyScene(w,h);const {segments,point}=scene;
- $('lhJourneyEmpty').hidden=segments.length>0;
- const dataset=state.data||{},peak=Math.max(0,Number(dataset.peak)||0);
- const chosenPalette=PALETTES[$('palette').value]||PALETTES.classic;
- $('lhJourneySpace').style.setProperty('--lh-journey-palette',chosenPalette.name);
- document.querySelector('#lhJourneySpace .lh-journey-gradient').style.background=`linear-gradient(90deg,${chosenPalette.colors.join(',')})`;
- $('lhJourneyPaletteName').textContent=`Heatmap palette · ${$('legendPalette').selectedOptions[0]?.textContent||'Classic glow'}`;
- const msg=segments.length?`${segments.length.toLocaleString()} displayed route segments · peak ${Math.round(peak).toLocaleString()} recorded passages · filtered local view`:'No recorded routes in the current geographic view';
- $('lhJourneySummary').textContent=msg+(lhJourney.detailed?' · detailed supports':' · clean route view');
- 
- c.save();c.lineWidth=1;c.strokeStyle='#61849A';c.globalAlpha=.19;
- for(let j=-4;j<=4;j++){
-  let p=point(j*.29,-1.3),q=point(j*.29,1.3);
-  c.beginPath();c.moveTo(p.x,p.y);c.lineTo(q.x,q.y);c.stroke();
-  p=point(-1.3,j*.29);q=point(1.3,j*.29);
-  c.beginPath();c.moveTo(p.x,p.y);c.lineTo(q.x,q.y);c.stroke();
- }
- c.restore();
- const ordered=segments.map(s=>({s,depth:(point(s.ax,s.ay).depth+point(s.bx,s.by).depth)/2})).sort((a,b)=>b.depth-a.depth);
- const visible=[],colorLines=[];
- for(const {s} of ordered){
-  const a=point(s.ax,s.ay,s.z),b=point(s.bx,s.by,s.z);
-  const g1=point(s.ax,s.ay,0),g2=point(s.bx,s.by,0);
-  if((a.x<-100&&b.x<-100)||(a.x>w+100&&b.x>w+100)||(a.y<-120&&b.y<-120)||(a.y>h+120&&b.y>h+120))continue;
-  const hot=lhJourney.selected===s.index;
-  const hue=lhJourneyColor(s.z);
- 
- 
- 
-  if(!lhJourney.top&&lhJourney.supportOpacity>0&&(lhJourney.detailed||lhJourney.supportOpacity>=.55||(s.z>=.34&&s.index%7===0))){
-   c.beginPath();c.moveTo(g1.x,g1.y);c.lineTo(g2.x,g2.y);c.lineTo(b.x,b.y);c.lineTo(a.x,a.y);c.closePath();
-   c.fillStyle=hue;c.globalAlpha=lhJourney.supportOpacity;c.fill();c.globalAlpha=1;
-  }
-  c.lineCap=lhJourney.detailed?'round':'butt';c.lineJoin='round';c.beginPath();c.moveTo(a.x,a.y);c.lineTo(b.x,b.y);
-  c.strokeStyle='#061E32';c.lineWidth=hot?8:(lhJourney.detailed?5.8:6.2);c.stroke();
-  colorLines.push({a,b,hot,hue});
-  if(hot){c.beginPath();c.arc((a.x+b.x)/2,(a.y+b.y)/2,7,0,Math.PI*2);c.fillStyle='#F4D35E';c.fill();c.lineWidth=2;c.strokeStyle='#FFFDF7';c.stroke()}
-  visible.push({index:s.index,visits:s.visits,x:(a.x+b.x)/2,y:(a.y+b.y)/2,ax:a.x,ay:a.y,bx:b.x,by:b.y});
- }
- 
- 
- for(const line of colorLines){
-  c.lineCap='round';c.beginPath();c.moveTo(line.a.x,line.a.y);c.lineTo(line.b.x,line.b.y);
-  c.strokeStyle=line.hot?'#FFFFFF':line.hue;c.lineWidth=line.hot?4.8:(lhJourney.detailed?2.8:3.8);c.stroke();
- }
- lhJourney.screenSegments=visible;lhJourneySelectionInfo(visible.find(s=>s.index===lhJourney.selected));
- if(lhJourney.selected>=0){const pick=visible.find(s=>s.index===lhJourney.selected);
-  if(pick){const label=`${Math.round(pick.visits)} recorded passages`,tw=c.measureText(label).width;
-   const lx=lhJourneyClamp(pick.x+14,10,w-185),ly=lhJourneyClamp(pick.y-28,32,h-20);
-   c.fillStyle='#FAF0CA';c.beginPath();c.roundRect(lx,ly-21,Math.max(150,tw+24),32,7);c.fill();
-   c.fillStyle='#0D3B66';c.font='700 12px system-ui';c.fillText(label,lx+10,ly);}
- }
-}
-window.lhJourneySpaceRefresh=()=>{if(lhJourney.active)requestAnimationFrame(lhJourneyDraw)};
-$('lhJourneyEnter').addEventListener('click',lhJourneyOpen);
-$('lhJourneyExit').addEventListener('click',lhJourneyClose);
-$('lhJourneyReset').addEventListener('click',lhJourneyResetView);
-$('lhJourneyCompass').addEventListener('click',()=>{lhJourney.yaw=0;lhJourneyDraw();lhJourneyCanvas.focus({preventScroll:true})});
-$('lhJourneyTop').addEventListener('click',()=>{lhJourney.top=true;lhJourney.pitch=0;lhJourneySetButtons();lhJourneyDraw()});
-$('lhJourneyOrbit').addEventListener('click',()=>{lhJourney.top=false;lhJourney.pitch=42;lhJourneySetButtons();lhJourneyDraw()});
-$('lhJourneyLeft').addEventListener('click',()=>{lhJourney.yaw-=15;lhJourneyDraw()});
-$('lhJourneyRight').addEventListener('click',()=>{lhJourney.yaw+=15;lhJourneyDraw()});
-$('lhJourneyHeight').addEventListener('input',event=>{lhJourney.height=Number(event.target.value);lhJourneyDraw()});
-$('lhJourneySupport').addEventListener('input',event=>{lhJourney.supportOpacity=lhJourneyClamp(Number(event.target.value),0,1);$('lhJourneySupportValue').textContent=Math.round(lhJourney.supportOpacity*100)+'%';lhJourneyDraw()});
-$('lhJourneyDetail').addEventListener('click',()=>{lhJourney.detailed=!lhJourney.detailed;$('lhJourneyDetail').setAttribute('aria-pressed',String(lhJourney.detailed));lhJourneyDraw()});
-function lhJourneyPosition(e){const r=lhJourneyCanvas.getBoundingClientRect();return {x:e.clientX-r.left,y:e.clientY-r.top}}
-lhJourneyCanvas.addEventListener('pointerdown',e=>{
- if(e.button!==0&&e.button!==2)return;
- lhJourney.pointer={id:e.pointerId,x:e.clientX,y:e.clientY,initialX:e.clientX,initialY:e.clientY,pan:e.shiftKey||e.button===2};
- lhJourney.dragged=false;lhJourneyCanvas.setPointerCapture(e.pointerId);
-});
-lhJourneyCanvas.addEventListener('pointermove',e=>{
- const p=lhJourney.pointer;if(!p||p.id!==e.pointerId)return;
- const dx=e.clientX-p.x,dy=e.clientY-p.y;
- if(Math.abs(e.clientX-p.initialX)+Math.abs(e.clientY-p.initialY)>6)lhJourney.dragged=true;
- if(p.pan){lhJourney.panX+=dx;lhJourney.panY+=dy}else{lhJourney.yaw+=dx*.25;if(!lhJourney.top)lhJourney.pitch=lhJourneyClamp(lhJourney.pitch+dy*.22,12,72)}
- p.x=e.clientX;p.y=e.clientY;lhJourneyDraw();
-});
-lhJourneyCanvas.addEventListener('pointerup',e=>{
- const p=lhJourney.pointer;if(!p||p.id!==e.pointerId)return;
- if(!lhJourney.dragged){const hit=lhJourneyPosition(e);let nearest=null,best=24*24;
-  for(const s of lhJourney.screenSegments){
-   const dx=s.bx-s.ax,dy=s.by-s.ay;
-   const t=lhJourneyClamp(((hit.x-s.ax)*dx+(hit.y-s.ay)*dy)/Math.max(.001,dx*dx+dy*dy),0,1);
-   const d=(s.ax+dx*t-hit.x)**2+(s.ay+dy*t-hit.y)**2;
-   if(d<best){best=d;nearest=s}
-  }
-  lhJourney.selected=nearest?.index??-1;lhJourneyDraw();
- }
- lhJourney.pointer=null;
-});
-lhJourneyCanvas.addEventListener('pointercancel',()=>lhJourney.pointer=null);
-lhJourneyCanvas.addEventListener('contextmenu',e=>e.preventDefault());
-lhJourneyCanvas.addEventListener('wheel',e=>{
- if(!lhJourney.active)return;
- e.preventDefault();lhJourney.zoom=lhJourneyClamp(lhJourney.zoom*(e.deltaY<0?1.12:.89),.4,4);lhJourneyDraw();
-},{passive:false});
-lhJourneyCanvas.addEventListener('keydown',e=>{
- if(e.key==='Escape'){lhJourneyClose();return}
- if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','+','=','-'].includes(e.key))return;
- e.preventDefault();
- if(e.key==='ArrowLeft')lhJourney.yaw-=8;
- if(e.key==='ArrowRight')lhJourney.yaw+=8;
- if(e.key==='ArrowUp')lhJourney.panY-=12;
- if(e.key==='ArrowDown')lhJourney.panY+=12;
- if(e.key==='+'||e.key==='=')lhJourney.zoom=lhJourneyClamp(lhJourney.zoom*1.12,.4,4);
- if(e.key==='-')lhJourney.zoom=lhJourneyClamp(lhJourney.zoom*.89,.4,4);
- lhJourneyDraw();
-});
 
 
  
@@ -12371,7 +12529,6 @@ function lhCalendarClose(){
 }
 async function lhCalendarOpen(){
  if($('statsDialog').open)$('statsDialog').close();if(lhSourcePage.open)lhSourcePage.close();
- if(lhJourney.active)lhJourneyClose();
  lhCalState.open=true;$('lhCalendarWorkspace').hidden=false;$('lhCalendarWorkspace').scrollTop=0;$('lhNavCalendar').setAttribute('aria-expanded','true');
  lhRailSelect('calendar');$('lhCalFocus').value=lhCalFocus();
  await lhCalendarLoad(!lhCalState.initialized);
@@ -12408,15 +12565,15 @@ function lhCalendarRender(){
   const grid=document.createElement('div');grid.className='lh-cal-year-grid';
   for(let m=0;m<12;m++){const tile=document.createElement('div');tile.className='lh-cal-year-mini';tile.append(lhCalendarMiniMonth(m,data,byDay,true));grid.append(tile)}content.append(grid);
  }else{
-  const weekdays=document.createElement('div');weekdays.className='lh-cal-weekdays';for(const name of ['Mon','Tue','Wed','Thu','Fri','Sat','Sun']){const x=document.createElement('span');x.textContent=name;weekdays.append(x)}content.append(weekdays);
+  const weekdays=document.createElement('div');weekdays.className='lh-cal-weekdays';for(const name of ['Sun','Mon','Tue','Wed','Thu','Fri','Sat']){const x=document.createElement('span');x.textContent=name;weekdays.append(x)}content.append(weekdays);
   const grid=document.createElement('div');grid.className='lh-cal-days';
-  const first=(new Date(lhCalState.year,lhCalState.month,1).getDay()+6)%7;
+  const first=new Date(lhCalState.year,lhCalState.month,1).getDay();
   for(let i=0;i<first;i++){const blank=document.createElement('div');blank.className='lh-cal-empty-cell';blank.setAttribute('aria-hidden','true');grid.append(blank)}
   const n=new Date(lhCalState.year,lhCalState.month+1,0).getDate();
   for(let d=1;d<=n;d++){
    const key=lhCalDate(lhCalState.year,lhCalState.month,d),info=byDay.get(key),button=document.createElement('button');button.type='button';
    button.dataset.active=String(Boolean(info));button.setAttribute('aria-pressed',String(lhCalState.day===key));
-   button.setAttribute('aria-label',key+': '+(info?info.count+' recorded activities':'No recorded activities'));
+   button.setAttribute('aria-label',lhUSDate(key)+': '+(info?info.count+' recorded activities':'No recorded activities'));
    const number=document.createElement('span');number.className='lh-cal-day-number';number.textContent=String(d);button.append(number);
    const amount=document.createElement('span');amount.className='lh-cal-day-amount';amount.textContent=info?info.count+' '+(info.count===1?'activity':'activities'):' ';button.append(amount);
    if(info){const distance=document.createElement('span');distance.className='lh-cal-day-distance';distance.textContent=distanceLabel(info.distance_m);button.append(distance)}
@@ -12428,7 +12585,7 @@ function lhCalendarRender(){
 function lhCalendarMiniMonth(month,data,byDay,large){
  const info=data.months[String(lhCalState.year)+'-'+lhCalPad(month+1)],button=document.createElement('button');button.type='button';button.setAttribute('aria-pressed',String(!large&&lhCalState.view==='month'&&lhCalState.month===month));
  const name=document.createElement('strong');name.textContent=lhCalMonthNames[month];const sum=document.createElement('small');sum.textContent=info.count+' activities · '+distanceLabel(info.distance_m);button.append(name,sum);
- const dots=document.createElement('span');dots.className='lh-cal-mini-dots';const first=(new Date(lhCalState.year,month,1).getDay()+6)%7;
+ const dots=document.createElement('span');dots.className='lh-cal-mini-dots';const first=new Date(lhCalState.year,month,1).getDay();
  for(let i=0;i<first;i++){const item=document.createElement('i');item.style.visibility='hidden';dots.append(item)}
  const days=new Date(lhCalState.year,month+1,0).getDate();for(let d=1;d<=days;d++){
   const visits=byDay.get(lhCalDate(lhCalState.year,month,d))?.count||0,item=document.createElement('i');item.dataset.level=String(visits>=3?3:visits>=2?2:visits>=1?1:0);dots.append(item)
@@ -12440,7 +12597,7 @@ async function lhCalendarRenderDay(){
  const ticket=++lhCalState.dayLoading,day=lhCalState.day,data=lhCalState.data;
  const title=$('lhCalDayTitle'),subtitle=$('lhCalDaySummary'),rides=$('lhCalRides');rides.replaceChildren();
  if(!day||!data){title.textContent='Select a day';subtitle.textContent='Choose any calendar date to inspect its recorded GPS activity.';return}
- const label=new Date(day+'T12:00:00').toLocaleDateString(undefined,{weekday:'long',month:'long',day:'numeric',year:'numeric'});
+ const label=new Date(day+'T12:00:00').toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric',year:'numeric'});
  title.textContent=label;subtitle.textContent='Reading activities for the selected date…';
  try{
   const result=await getJson('/api/calendar-day?day='+encodeURIComponent(day)+'&focus='+encodeURIComponent(lhCalFocus()));
@@ -12466,7 +12623,7 @@ $('lhCalLatest').onclick=()=>{lhCalState.view='month';lhCalendarLoad(true)};
 $('lhCalFocus').onchange=()=>{$('activityFocus').value=$('lhCalFocus').value;$('activityFocus').dispatchEvent(new Event('change',{bubbles:true}));};
 $('activityFocus').addEventListener('change',()=>{if(lhCalState.open){$('lhCalFocus').value=activityFocus;lhCalState.initialized=false;lhCalendarLoad(true)}});
 
-const lhJourneyResize=new ResizeObserver(()=>{if(lhJourney.active)lhJourneyDraw()});lhJourneyResize.observe($('lhJourneySpace'));
+
 
 </script></body></html>'''
 
@@ -13457,7 +13614,59 @@ def log_startup_failure():
             pass
 
 
+
+def management_cli(argv):
+    """Offline/local settings management; no account secrets are displayed."""
+    global DB_PATH
+    p=argparse.ArgumentParser(prog='LibreHeatmaps.py manage',description='Local SSH/terminal management (no browser required)')
+    p.add_argument('--data-dir',type=Path,default=Path.home()/'.libreheatmaps',help='The same data directory used by the running app')
+    sub=p.add_subparsers(dest='command',required=True)
+    sub.add_parser('status',help='Show library count and scheduled import settings')
+    sync=sub.add_parser('auto-sync',help='Enable or pause scheduled provider imports without disconnecting')
+    sync.add_argument('provider',choices=('garmin','strava'))
+    sync.add_argument('state',choices=('on','off'))
+    every=sub.add_parser('sync-interval',help='Set scheduled provider check interval in minutes')
+    every.add_argument('provider',choices=('garmin','strava'))
+    every.add_argument('minutes',type=int)
+    watched=sub.add_parser('watch-folder',help='Set an existing absolute directory to watch, or off')
+    watched.add_argument('path')
+    args=p.parse_args(argv)
+    data=args.data_dir.expanduser().resolve()
+    if args.command=='status' and not (data/'activities.sqlite3').exists():
+        p.error('No activity library found in '+str(data))
+    data.mkdir(parents=True,exist_ok=True)
+    DB_PATH=data/'activities.sqlite3'
+    init_db()
+    if args.command=='status':
+        with db_connect() as con:
+            count=con.execute('SELECT COUNT(*) FROM activities').fetchone()[0]
+            rows=dict(con.execute("SELECT key,value FROM app_settings WHERE key IN ('garmin_sync_minutes','strava_sync_minutes','watch_folder')"))
+        print('LibreHeatmaps '+VERSION)
+        print('Data directory: '+str(data))
+        print('Activities: '+str(count))
+        for provider in ('garmin','strava'):
+            print(provider.title()+' automatic checks: '+('on' if provider_auto_sync_enabled(provider) else 'off'))
+            print(provider.title()+' check interval: '+str(rows.get(provider+'_sync_minutes','60'))+' minutes')
+        print('Watch folder: '+(rows.get('watch_folder') or 'off'))
+        return
+    if args.command=='auto-sync':
+        key=args.provider+'_auto_sync_enabled'; value='1' if args.state=='on' else '0'
+    elif args.command=='sync-interval':
+        if not 15<=args.minutes<=1440:p.error('Interval must be 15–1440 minutes')
+        key=args.provider+'_sync_minutes';value=str(args.minutes)
+    else:
+        key='watch_folder'
+        try:value=normalize_watch_folder('' if args.path=='off' else args.path)
+        except ValueError as exc:p.error(str(exc))
+    with db_connect() as con:
+        con.execute('INSERT OR REPLACE INTO app_settings(key,value) VALUES (?,?)',(key,value))
+    print('Saved '+key+': '+(value or 'off'))
+    print('The running app reads these settings on its next scheduler check; reopen Settings to refresh its displayed values.')
+
 def main():
+    if len(sys.argv)>1 and sys.argv[1]=="manage":
+        management_cli(sys.argv[2:])
+        return
     global DB_PATH, SERVER_STARTED
     parser = argparse.ArgumentParser(description="LibreHeatmaps local GPS activity viewer")
     parser.add_argument("--port", type=int, default=DEFAULT_WEB_PORT, help="Local browser port (default 63120; use 0 only for a temporary port)")

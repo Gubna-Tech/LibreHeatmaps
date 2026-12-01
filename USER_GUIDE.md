@@ -1,6 +1,6 @@
 # LibreHeatmaps User Guide
 
-LibreHeatmaps v1.3.0 is a local-first GPS history and heatmap application. It runs from a Python file, opens its interface in your web browser, and stores imported activities in a local SQLite library. No LibreHeatmaps account, subscription, or third-party Python package is required. Cycling is the default activity focus, but running, walking, hiking, and other recorded GPS activities are supported.
+LibreHeatmaps v1.3.2 is a local-first GPS history and heatmap application. It runs from a Python file, opens its interface in your web browser, and stores imported activities in a local SQLite library. No LibreHeatmaps account, subscription, or third-party Python package is required. Cycling is the default activity focus, but running, walking, hiking, and other recorded GPS activities are supported.
 
 This guide covers everyday use, available controls, and important data and privacy limits. For a short introduction, see the [README](README.md).
 
@@ -15,11 +15,11 @@ The application does not move or delete your original import files. Keep your or
 
 ### How the interface is organized
 
-The **narrow left rail** selects a destination. The **wider panel beside it** provides shortcuts *within the selected destination*, rather than a second list of unrelated pages. The main workspace displays the selected page. On narrower screens, the navigation adapts so the content remains usable.
+The **left icon-and-label tile rail** selects a destination. On desktop, the square buttons scale with the available window height so all destinations, including **Settings** and **Exit**, stay visible without scrolling the navigation rail. The **wider panel beside it** provides shortcuts *within the selected destination*, rather than a second list of unrelated pages. The main workspace displays the selected page. On narrower screens, the navigation adapts so the content remains usable.
 
 | Left-rail destination | What you can do |
 | --- | --- |
-| **Explore** | View the original 2D heatmap, import, filter, customize map layers, use Time Lens and Place Lens, and open Journey Space. |
+| **Explore** | View the original 2D heatmap, import, filter, customize map layers, use Time Lens and Place Lens, and inspect activity elevation profiles. |
 | **Overview** | See your personal metric-card dashboard and its grouped totals, personal records, trends, milestones, and Types & Gear sections. |
 | **Analytics** | Inspect activity patterns and charts for distance, speed, time, and frequency. |
 | **Advanced data** | See supported recorded device, sensor, and weather fields when advanced insights are enabled. |
@@ -31,7 +31,7 @@ The **narrow left rail** selects a destination. The **wider panel beside it** pr
 | **Calendar** | Explore recorded days and months, annual activity patterns, and activities on a selected day. |
 | **Sources** | Set library-wide priorities for fields available from overlapping Garmin, Strava, and imported-file recordings. |
 
-**Settings** and **Exit** are located at the bottom of the rail. Use the **Close** control on an insights workspace, or select **Explore**, to return to the map. The adjacent contextual shortcuts depend on the selected page: for example, **Activities** offers **Recent activities** and **Longest routes**, while **Data explorer** offers shortcuts to filters, columns, table, and pagination. They scroll or navigate within the existing content; they do not make copies of a page.
+**Settings** and **Exit** are pinned at the bottom and use the same tile design as the main navigation. Use the **Close** control on an insights workspace, or select **Explore**, to return to the map. The adjacent contextual shortcuts depend on the selected page: for example, **Activities** offers **Recent activities** and **Longest routes**, while **Data explorer** offers shortcuts to filters, columns, table, and pagination. They scroll or navigate within the existing content; they do not make copies of a page.
 
 On desktop, **Ctrl+K** (or **Cmd+K** on macOS) opens quick navigation. Type the destination or action, press Enter to activate a result, or Escape to dismiss it. All of these features remain available through visible controls as well.
 
@@ -64,6 +64,8 @@ Under **Settings → Imports & connections**, choose **Your automatic import fol
 - Supported files use the ordinary local importer. Existing source files are not moved or deleted.
 - The watched folder is optional and separate from Garmin Connect or Strava connectivity. If another service copies recordings into the folder, LibreHeatmaps can import them without controlling that service.
 
+**Automatic-check controls:** Under **Settings → Imports & connections**, pause or resume scheduled checks for Garmin and Strava independently. Turning off an automatic check keeps the account connected and the imported rides available. Manual sync remains possible. Disabling Garmin automatic checks also pauses scheduled full-history progression without discarding its saved cursor. Select **Save settings** to apply changes.
+
 ### Garmin Edge: USB transfer
 
 Connect a Garmin Edge or another compatible device that appears as a mounted USB storage drive. In **Settings → Imports & connections**, select **Find connected Garmin**, then the control for copying and importing FIT rides. The importer reads recorded FIT files in the device's `Garmin/Activity` or `Garmin/Activities` directory, makes local archival copies in `Garmin-FIT-Archive` beside the database, and imports new recordings. The original device files are not deleted. **Open local FIT archive** opens the computer-side copy directory. This path requires USB storage access, not cloud connectivity.
@@ -74,8 +76,8 @@ For optional wireless retrieval, configure a **Garmin Connect Personal API key**
 
 - A stored key means the key was saved locally, **not** that authentication and downloading have succeeded. Use **Sync now** and read its result to confirm access.
 - Normal checks occur on startup and, by default, every **60 minutes** while the application runs. Change the interval in Settings (15–1440 minutes) and save it. A manual check resets the next automatic countdown.
-- **Recent Garmin activities to check (1–100)** defaults to **25**. It limits routine discovery, not the number of activities the library may contain.
-- For a substantial older account history, choose **Import full history**. This separately scans older activity pages, tracks progress, and offers **Pause**, **Resume full import**, and **Rescan full history**. Its progress can appear in the import area and map caption; newly imported routes periodically refresh the local map.
+- **Recent Garmin activities to check (1–100)** defaults to **25**. A message such as “23 returned” means Garmin supplied 23 recent entries for that check; it does **not** mean the full account has only 23 rides. Short pages are followed by an additional request, and the routine window remains limited to the configured number. It does not perform full-account history import.
+- For a substantial older account history, select **Settings → Imports & connections → Import full history** (also linked from the Explore import card when a Garmin account is connected). This separately scans older activity pages, tracks progress, and offers **Pause**, **Resume full import**, and **Rescan full history**. Its progress can appear in the import area and map caption; newly imported routes periodically refresh the local map. Garmin pages shorter than 100 no longer end history prematurely; the process scans until a truly empty page. This can take time and be paused or rate-limited. The automatic Garmin checks switch also pauses background full-history progress without disconnecting. Older builds could have marked an incomplete history as finished; choose **Rescan full history** once to verify those histories. Existing imported rides are not deleted.
 - If a watched folder is configured and accessible, supported downloaded FIT files can also be retained there. Sync can still add activities to the database when the optional folder is unavailable.
 - **Disconnect Garmin** removes the locally saved key. To revoke the credential at the provider as well, revoke/delete that key in Garmin Connect. The key is not included in portable library backups.
 
@@ -94,6 +96,8 @@ This feature uses a **separate Edge/Chrome browser profile** to access the signe
 
 Only downloads from activities actually accessible through the signed-in account can succeed. Website pagination, login challenges, network failures, and access restrictions may prevent a check; the connector does not bypass these restrictions. The optional official OAuth/API integration is **not** included in this version. Activity data arriving through a connected third-party bicycle app can be imported if the corresponding Strava recording supplies an accessible GPX; absent sensor data cannot be reconstructed.
 
+The left rail contains evenly spaced square navigation buttons, including Settings and Exit, sized to fit supported desktop heights without scrolling. Controls use clear text contrast and honor reduced-motion preferences.
+
 ## 3. Explore the 2D heatmap
 
 Select **Explore** from the left rail. The original 2D heatmap and its five color palettes—**Classic glow, Ember, Violet, Ocean, and Forest**—remain independent from the navy, cream, and yellow application styling.
@@ -104,23 +108,11 @@ Select **Explore** from the left rail. The original 2D heatmap and its five colo
 - **Cycle paths:** Toggle the optional CyclOSM path overlay and select its **Overlay color**. It sits beneath your recorded routes. The overlay is not a routing guarantee and will not show every path at every map zoom. It does not need to load for Running & walking focus.
 - **Route focus:** Choose **Show only this activity on map** from a route preview. Use **Show all activities** to return to the wider library view.
 
-**Time Lens:** Use the compact year/month control on the map. **Through date** includes activity history up to the selected period; **Selected period** limits it to that year or month. Step with the arrows, use **Play** for the year sequence (unavailable in reduced-motion mode), or select **All** to remove the time restriction. **Details** reveals a year slider and period information; **Hide** collapses the control. Time Lens filters the view, not the activity records or their timestamps.
+**Time Lens:** Use the original compact year/month toolbar positioned at the bottom of the heatmap, with map attribution kept clear. **Through date** includes activity history up to the selected period; **Selected period** limits it to that year or month. Step with the arrows, use **Play** for the year sequence (unavailable in reduced-motion mode), or select **All** to remove the time restriction. **Details** reveals a year slider and period information; **Hide** collapses the control. Time Lens filters the view, not the activity records or their timestamps.
 
 **Place Lens:** Click or tap a map location to inspect locally stored activities passing nearby; dragging continues to pan. Choose a radius of **100, 250, 500, or 1,000 metres**. The results can show visits and a monthly **Visit rhythm**; choose an activity to preview it or **On map** to focus its route. A linked telemetry point may also be opened in Place Lens. For very dense libraries, **Partial result** means a bounded search did not inspect every eligible segment. This tool measures approximate track proximity, not visits to a specific building or address. The application does not send your full library to an external place-search service.
 
 **Visit counts:** Hover over highlighted heatmap sections to see the number of distinct recorded activities near that part of the map, within the current filters. Going out and back along a road in the same recording counts once; this is an activity count, not an exact traversal count.
-
-### Journey Space: a separate 3D visit-frequency view
-
-From **Explore**, choose **Explore in 3D** in the **Journey Space** card. The raised route geometry represents **repeat visit frequency, not altitude, terrain, or road height**. The underlying 2D heatmap and all original palettes remain unchanged.
-
-- **Depth** adjusts the height of the displayed visit-frequency structures.
-- **Ground fill** independently controls how opaque the colored surfaces beneath the raised routes appear, from **0%** to **100%**. At higher values it can give the route supports a continuous, solid appearance even in the cleaner presentation mode.
-- **Clean / Details** changes the visible support structure without changing any route. **Reset view** restores the initial camera and appearance controls, including a light ground fill.
-- Drag to **orbit**, Shift-drag to **pan**, and scroll to **zoom**. **Top** returns to an overhead perspective; camera/compass controls help orient the view.
-- Click a visible segment to inspect recorded passage frequency. Choose **Return to heatmap** to restore the normal 2D map.
-
-Journey Space is a visual exploration of filtered local route data. It does not download terrain elevation or rewrite GPS coordinates. The source map's applicable attribution remains visible.
 
 ## 4. Calendar: find when you were active
 
@@ -172,6 +164,8 @@ The shared Insights filters include sport, bike where relevant, year, and month.
 
 Choose a linked activity from Overview, Activities, Data explorer, Calendar, Compare, or a nearby-place result. Its individual preview shows the stored route over the selected map style when online tiles are enabled; with tiles disabled, a locally drawn route remains available. Some screens label the activity a **Ride preview** even when the library contains other GPS sports.
 
+**Display units:** The chart axes, point readouts, comparison trends, summaries, and GPS repair diagnostics follow the saved units: mi/mph/ft/°F or km/km/h/m/°C. Switching units does not change original GPS positions, recorded temperatures, or other stored sensor values. **Date displays:** Charts, activity lists, and dates throughout the interface use U.S. month-first notation (for example `11/30/2026` and `11/26` for November 2026). The Calendar uses Sunday-first weeks. Dates inside GPS files, the database, import/export formats, and date-filter controls retain their standard machine-readable formats.
+
 **Telemetry** is a time-stamped sequence of GPS position and recorded sensor values. Depending on the source, the graph can offer **speed, heart rate, power, cadence, elevation, or temperature**. Select a **Measurement**, move over or click the graph, or change the **Ride position** slider to highlight the corresponding recorded position on the route. Missing measurements are not synthesized. For a maximum-speed or cadence record, **Show where** identifies the highest available timestamped sample; a device-wide summary maximum might not occur at exactly that sample.
 
 ### Offline 3D elevation viewer
@@ -180,11 +174,11 @@ Choose **3D elevation** when a route contains sufficient recorded elevation info
 
 Use the playback and position controls to inspect the course. The accompanying **Route location** map shows the corresponding GPS point, the traveled portion of the route, and the remaining path. **Follow rider** tracks the current position; **Whole route** frames the course; use **+ / −** or supported scrolling to change the view without forcing an unrelated mode. Select a recorded path position in that map to jump to the matching section of the 3D profile and telemetry. Available live instruments display recorded speed, cadence, power, heart rate, temperature, and position when present. The condensed replay is **not the original riding speed**.
 
-Where a course revisits nearly identical GPS coordinates, the elevation presentation may visually align closely overlapping recorded passes under conservative safeguards. This is display-only and does not rewrite recorded altitudes, summaries, or stored GPS points. Bridges, different track levels, and GPS drift can still create ambiguous profiles.
+Where a course retraces the same path in the opposite direction, the elevation presentation compares nearby recorded samples **before display downsampling** and can visually align repeated passes even when the device's altitude readings have drifted. The 3D height scale also avoids magnifying very small altitude ranges to the same maximum height as major climbs. **This is display-only:** the elevation reading, local grade, activity totals, original GPS positions, and original files remain unchanged. Adjacent but different tracks, bridges, and multi-level paths may still be ambiguous; this view does not independently verify the true ground elevation.
 
 ### Online 3D Flyover
 
-Choose **Flyover** in an activity preview to follow its route across optional online satellite imagery, terrain, and simplified mapped buildings. This is separate from the offline 3D elevation profile and the local Journey Space visited-roads visualization.
+Choose **Flyover** in an activity preview to follow its route across optional online satellite imagery, terrain, and simplified mapped buildings. This is separate from the offline 3D elevation profile and the ordinary 2D heatmap.
 
 - Use **Play / Pause**, the progress scrubber, and supported playback rates to move along the recording. Replay is distance-adaptive and cinematic, not a reproduction of the original activity speed.
 - Choose available camera views, use **Follow rider** to resume automatic tracking after manual camera movement, and change between **3D scenery + satellite** and **Flat satellite · reference**.
@@ -222,12 +216,12 @@ Open **Settings** from the bottom of the rail. The main categories are **Appeara
 
 Under **Settings → Library & backups**:
 
-- **Download backup ZIP** produces a portable snapshot containing the local activity database and supported settings. It includes sensitive location data. It **does not** contain your original FIT/GPX/TCX source files, complete account archives, Garmin API key, or Strava browser session.
-- **Restore from ZIP** validates a compatible backup and, after confirmation, **replaces the current library and settings**. Save a backup of the current library before restoring another one.
+- **Download backup ZIP** creates a portable, integrity-checked SQLite library backup containing activities, imported GPS positions, telemetry, and settings. It includes sensitive location data. Wait for the browser download to finish and confirm the file exists. Then use **Verify backup ZIP** to open the downloaded file and check its database integrity and activity count without changing anything. Do not delete activities until the saved ZIP verifies successfully. Large collections (including 10,000 or more activities) can take longer and require substantial free disk space during backup and restoration; the backup size depends on the actual GPS and telemetry payloads. The backup **does not** include original FIT/GPX/TCX source files, complete account archives, Garmin API key, or Strava browser session.
+- **Restore from ZIP** validates a compatible backup and, after confirmation, **replaces the current SQLite library and settings**. The application first snapshots the library being replaced so it can roll back if restoring fails. It does not merge the backup with imported stress-test activities. Save and verify any stress-test backup separately if you want to keep it.
 - **Local data & cache** shows the actual data/database directory. **Open folder** displays it. **Refresh map cache** removes generated view calculations without deleting activity records.
-- **Delete local activity data** is destructive and requires explicit confirmation. It removes locally stored activity data, import history, and internal duplicate history, but not your original imported files in external folders, Garmin/Strava accounts, or separately managed connected sessions. Sync settings may allow source activities to be retrieved again later; do not use Delete as a remote-account revocation control.
+- **Delete local activity data** is destructive and requires explicit confirmation. To test a 1,500-activity dataset, first download and verify a ZIP of your real library; store an additional copy somewhere safe, disable automatic account syncing or watched-folder imports for the test period, delete activity data, and import the synthetic stress-test files. When finished, use Restore from ZIP to restore your real library and reload the application. Verify the restored activity count before reconnecting automatic sources. It removes locally stored activity data, import history, and internal duplicate history, but not your original imported files in external folders, Garmin/Strava accounts, or separately managed connected sessions. Sync settings may allow source activities to be retrieved again later; do not use Delete as a remote-account revocation control.
 
-Under **Settings → Updates**, choose **Check for updates** to check GitHub. The application can download and verify a compatible release and back up earlier application files in `LibreHeatmaps-backups` before updating. **That updater backup is not a portable activity-library backup.** Keep a separate database backup before a major upgrade and restart the application after installing an update. Update checks require internet access.
+LibreHeatmaps checks GitHub automatically after the browser opens and periodically while it is active. When a newer published release is ready, a small indicator appears on the left **Settings** button and beside **Settings → Updates**, and the verified Install button is highlighted. Select **Check for updates** to refresh manually. The application verifies the release and saves earlier application files in `LibreHeatmaps-backups` before installing; nothing is installed without your confirmation. **That updater backup is not a portable activity-library backup.** Keep a separate database backup before a major upgrade and restart the application after installing an update. Update checks require internet access.
 
 To stop saved account access, disconnect the **Garmin key** and the **Strava website session** separately in **Imports & connections**. Disconnecting should not delete already imported rides. For provider-wide revocation, use the provider's own account controls.
 
@@ -236,7 +230,7 @@ To stop saved account access, disconnect the **Garmin key** and the **Strava web
 - Imported GPS tracks, recorded statistics, dashboard content, and the SQLite library are stored locally; LibreHeatmaps has no cloud account for your library.
 - **Online map tiles**, optional cycling layers, satellite/terrain imagery, and 3D Flyover may contact third-party providers. They can see your IP address and the geographic area requested. Keep map-provider credits, including **OpenStreetMap contributors**, visible in the applicable views.
 - Turning **Online map tiles** off avoids ordinary basemap requests. A locally drawn heatmap/route remains available without an online background. Flyover itself requires online resources and is not an offline terrain viewer.
-- Optional **Garmin** and **Strava** connections contact those services to retrieve activities; Strava browser automation is experimental and unofficial. Manual **update checks** contact GitHub. These connections do not mean your full SQLite library is uploaded to a LibreHeatmaps server.
+- Optional **Garmin** and **Strava** connections contact those services to retrieve activities; Strava browser automation is experimental and unofficial. Automatic and manual **update checks** contact GitHub. These connections do not mean your full SQLite library is uploaded to a LibreHeatmaps server.
 - An exported GPX, screenshot, heatmap image, or database backup may disclose home locations, habitual travel patterns, or other precise places. Do not post an unredacted database, full activity export, private keys, or account archive in a public issue.
 
 ## 12. Troubleshooting
@@ -249,6 +243,7 @@ To stop saved account access, disconnect the **Garmin key** and the **Strava web
 | **A weather or performance card is missing** | Enable supported advanced insights, confirm the original activity has the corresponding field, then select it in **Customize cards**. Missing source readings cannot be calculated into factual records. |
 | **Strava sign-in succeeded but no rides appeared** | Check the actual completed **Strava GPX sync** status; you may have no missing GPX activities, insufficient accessible links, or a download failure. The default scan checks up to 25 IDs, not the entire history. |
 | **Strava says Reconnect** | Complete the sign-in again through the dedicated browser profile. A failed website/network check does not imply that your existing library was deleted. |
+| **Garmin only checks 23–25 activities** | Scheduled sync is a *recent activity window* (25 by default), not the full account. If Garmin returns a short page, the app follows it with another page request. Use **Settings → Imports & connections → Import full history** for older rides; if an earlier build claimed completion too soon, choose **Rescan full history**. Do not disconnect or clear your library to fix this. |
 | **Garmin does not import** | Confirm the connected key was authenticated by a successful sync, check Garmin Connect for available recordings, and review permissions/network/rate-limit errors. For old rides, use **Import full history**. For USB, ensure the device mounts as a drive. |
 | **An activity has unrealistic speed or a GPS jump** | Review optional **Review anomalies** filtering, then inspect the individual activity's **Review GPS spikes** proposals if you want to consider a manual route repair. |
 | **A 3D elevation viewer is unavailable** | Confirm that the source contains sufficient usable recorded altitude samples; it does not generate terrain or synthetic altitude from 2D GPS coordinates. |
@@ -257,3 +252,47 @@ To stop saved account access, disconnect the **Garmin key** and the **Strava web
 | **A restore or update failed** | Read the displayed error and keep the previous library backup and original source files until the application works normally. |
 
 LibreHeatmaps is independent of Strava, Garmin, and third-party map providers. See [LICENSE](LICENSE) for the license.
+
+
+## 13. Remote administration over SSH
+
+LibreHeatmaps includes built-in local management commands. Run these in a terminal on the **same machine** hosting the app (or through SSH). They do not require opening a browser or exposing the web server to the internet. Use the same OS user and data directory as the running LibreHeatmaps instance.
+
+```bash
+# Launch as a headless local service (runs on 127.0.0.1 only)
+python3 LibreHeatmaps.py --no-browser
+
+# Read the imported-activity count and import automation settings
+python3 LibreHeatmaps.py manage status
+
+# Pause or resume each connected provider independently
+python3 LibreHeatmaps.py manage auto-sync garmin off
+python3 LibreHeatmaps.py manage auto-sync garmin on
+python3 LibreHeatmaps.py manage auto-sync strava off
+python3 LibreHeatmaps.py manage auto-sync strava on
+
+# Check every two hours (supported range: 15–1440 minutes)
+python3 LibreHeatmaps.py manage sync-interval garmin 120
+python3 LibreHeatmaps.py manage sync-interval strava 120
+
+# Watch a directory for new GPS files, or stop watching
+python3 LibreHeatmaps.py manage watch-folder /absolute/path/to/gps
+python3 LibreHeatmaps.py manage watch-folder off
+
+# Show all remote-management options
+python3 LibreHeatmaps.py manage --help
+```
+
+The default app data directory is `~/.libreheatmaps`. If a different one was used to launch the application, specify it **before the management action**, for example:
+
+```bash
+python3 LibreHeatmaps.py manage --data-dir /srv/libreheatmaps/data status
+python3 LibreHeatmaps.py manage --data-dir /srv/libreheatmaps/data auto-sync garmin off
+python3 LibreHeatmaps.py --data-dir /srv/libreheatmaps/data --no-browser
+```
+
+Automatic-sync toggles **do not disconnect accounts, delete browser sessions, clear activities, or remove original source files**. Changes take effect when the running scheduler next reads the settings. A currently running download is not canceled. The GUI Settings dialog may need to be reopened to display settings changed externally. The provider must already be connected using its normal sign-in flow; these commands do not log in to Strava or Garmin. Manual sync continues to be available.
+
+**Access and security:** the built-in web server intentionally binds to `127.0.0.1`, even when started with `--no-browser`. To view it from your own laptop over SSH, use a local tunnel instead of making the server publicly accessible: `ssh -L 63120:127.0.0.1:63120 user@device` then visit `http://127.0.0.1:63120` on the laptop. Protect the host account and data directory: activity data and saved account sessions are private. Management commands use normal local filesystem permissions; they do not provide a separate authentication layer.
+
+The application's normal Updates screen handles verified release installation; this management interface deliberately does not bypass its verification process or alter user-owned GPS exports.
