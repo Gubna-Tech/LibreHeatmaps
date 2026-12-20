@@ -1,6 +1,6 @@
 # LibreHeatmaps User Guide
 
-LibreHeatmaps v1.3.2 is a local-first GPS history and heatmap application. It runs from a Python file, opens its interface in your web browser, and stores imported activities in a local SQLite library. No LibreHeatmaps account, subscription, or third-party Python package is required. Cycling is the default activity focus, but running, walking, hiking, and other recorded GPS activities are supported.
+LibreHeatmaps v1.3.3 is a local-first GPS history and heatmap application. It runs from a Python file, opens its interface in your web browser, and stores imported activities in a local SQLite library. No LibreHeatmaps account, subscription, or third-party Python package is required. Cycling is the default activity focus, but running, walking, hiking, and other recorded GPS activities are supported.
 
 This guide covers everyday use, available controls, and important data and privacy limits. For a short introduction, see the [README](README.md).
 
@@ -217,9 +217,9 @@ Open **Settings** from the bottom of the rail. The main categories are **Appeara
 Under **Settings → Library & backups**:
 
 - **Download backup ZIP** creates a portable, integrity-checked SQLite library backup containing activities, imported GPS positions, telemetry, and settings. It includes sensitive location data. Wait for the browser download to finish and confirm the file exists. Then use **Verify backup ZIP** to open the downloaded file and check its database integrity and activity count without changing anything. Do not delete activities until the saved ZIP verifies successfully. Large collections (including 10,000 or more activities) can take longer and require substantial free disk space during backup and restoration; the backup size depends on the actual GPS and telemetry payloads. The backup **does not** include original FIT/GPX/TCX source files, complete account archives, Garmin API key, or Strava browser session.
-- **Restore from ZIP** validates a compatible backup and, after confirmation, **replaces the current SQLite library and settings**. The application first snapshots the library being replaced so it can roll back if restoring fails. It does not merge the backup with imported stress-test activities. Save and verify any stress-test backup separately if you want to keep it.
+- **Restore from ZIP** validates a compatible backup and, after confirmation, **replaces the current SQLite library and settings**. The application first snapshots the library being replaced so it can roll back if restoring fails. Save a separate backup of the current library first if you want to keep it.
 - **Local data & cache** shows the actual data/database directory. **Open folder** displays it. **Refresh map cache** removes generated view calculations without deleting activity records.
-- **Delete local activity data** is destructive and requires explicit confirmation. To test a 1,500-activity dataset, first download and verify a ZIP of your real library; store an additional copy somewhere safe, disable automatic account syncing or watched-folder imports for the test period, delete activity data, and import the synthetic stress-test files. When finished, use Restore from ZIP to restore your real library and reload the application. Verify the restored activity count before reconnecting automatic sources. It removes locally stored activity data, import history, and internal duplicate history, but not your original imported files in external folders, Garmin/Strava accounts, or separately managed connected sessions. Sync settings may allow source activities to be retrieved again later; do not use Delete as a remote-account revocation control.
+- **Delete local activity data** is destructive and requires explicit confirmation. Download and verify a backup first. Deletion removes locally stored activity data, import history, and internal duplicate history, but not your original imported files in external folders, Garmin/Strava accounts, or separately managed connected sessions. Sync settings may allow source activities to be retrieved again later; do not use Delete as a remote-account revocation control.
 
 LibreHeatmaps checks GitHub automatically after the browser opens and periodically while it is active. When a newer published release is ready, a small indicator appears on the left **Settings** button and beside **Settings → Updates**, and the verified Install button is highlighted. Select **Check for updates** to refresh manually. The application verifies the release and saves earlier application files in `LibreHeatmaps-backups` before installing; nothing is installed without your confirmation. **That updater backup is not a portable activity-library backup.** Keep a separate database backup before a major upgrade and restart the application after installing an update. Update checks require internet access.
 
@@ -258,28 +258,22 @@ LibreHeatmaps is independent of Strava, Garmin, and third-party map providers. S
 
 LibreHeatmaps includes built-in local management commands. Run these in a terminal on the **same machine** hosting the app (or through SSH). They do not require opening a browser or exposing the web server to the internet. Use the same OS user and data directory as the running LibreHeatmaps instance.
 
-```bash
-# Launch as a headless local service (runs on 127.0.0.1 only)
-python3 LibreHeatmaps.py --no-browser
+Check the installed version with `python3 LibreHeatmaps.py --version`. Start the server with `python3 LibreHeatmaps.py --no-browser`. It listens on 127.0.0.1 and runs until stopped. Use a second terminal for management commands.
 
-# Read the imported-activity count and import automation settings
+```bash
 python3 LibreHeatmaps.py manage status
 
-# Pause or resume each connected provider independently
 python3 LibreHeatmaps.py manage auto-sync garmin off
 python3 LibreHeatmaps.py manage auto-sync garmin on
 python3 LibreHeatmaps.py manage auto-sync strava off
 python3 LibreHeatmaps.py manage auto-sync strava on
 
-# Check every two hours (supported range: 15–1440 minutes)
 python3 LibreHeatmaps.py manage sync-interval garmin 120
 python3 LibreHeatmaps.py manage sync-interval strava 120
 
-# Watch a directory for new GPS files, or stop watching
 python3 LibreHeatmaps.py manage watch-folder /absolute/path/to/gps
 python3 LibreHeatmaps.py manage watch-folder off
 
-# Show all remote-management options
 python3 LibreHeatmaps.py manage --help
 ```
 

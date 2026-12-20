@@ -38,10 +38,10 @@ import webbrowser
 import zipfile
 import zlib
 
-VERSION = "1.3.2"
-DEFAULT_WEB_PORT = 63120   
+VERSION = "1.3.3"
+DEFAULT_WEB_PORT = 63120
 FORMATS = (".fit", ".fit.gz", ".gpx", ".gpx.gz", ".tcx", ".tcx.gz", ".kml", ".kml.gz", ".kmz", ".geojson", ".geojson.gz")
-MAP_FORMAT_LIMIT = 64 * 1024 * 1024   
+MAP_FORMAT_LIMIT = 64 * 1024 * 1024
 MAX_MEMBER = 512 * 1024 * 1024
 MAX_UPLOAD = 8 * 1024 * 1024 * 1024
 FIT_EPOCH = dt.datetime(1989, 12, 31, tzinfo=dt.timezone.utc)
@@ -104,7 +104,6 @@ def current_view_cancelled(session, serial):
     return cancelled
 
 
-
 class BoundedStream:
     def __init__(self, stream, limit=MAX_MEMBER):
         self.stream = stream
@@ -133,8 +132,11 @@ def keep_telemetry_sample(summary, sample):
     stride=summary.setdefault('_telemetry_stride',1)
     index=summary.get('_telemetry_index',0)
     summary['_telemetry_index']=index+1
-    if index%stride:return
     sample=[value if not isinstance(value,(int,float)) or math.isfinite(value) else None for value in sample]
+    if index%stride:
+        summary["_last_sample"] = sample
+        return
+    summary.pop("_last_sample", None)
     samples.append(sample)
     if len(samples)>5000:
         summary['_telemetry']=samples[::2]
@@ -355,6 +357,8 @@ def summarize_track_samples(samples, summary=None):
     last_altitude = None
     moving = ascent = 0.0
     moving_count = altitude_count = 0
+    temperature_sum = temperature_count = 0
+    max_temperature = None
     for item in samples:
         if item is None:
             previous = last_altitude = None
@@ -363,9 +367,17 @@ def summarize_track_samples(samples, summary=None):
         lat, lon, stamp, altitude = item[:4]
         extras=(list(item[4:8])+[None]*4)[:4]
         extras=[v if v is None or (isinstance(v,(int,float)) and math.isfinite(v)) else None for v in extras]
-        if not (math.isfinite(lat) and math.isfinite(lon) and -90<=lat<=90 and -180<=lon<=180):
+        if not (math.isfinite(lat) and math.isfinite(lon) and -85.0511<=lat<=85.0511 and -180<=lon<=180):
             previous=last_altitude=None
+            yield None
             continue
+        temperature = extras[3]
+        if temperature is not None and -80 <= temperature < 100:
+            temperature_sum += temperature
+            temperature_count += 1
+            max_temperature = temperature if max_temperature is None else max(max_temperature, temperature)
+        else:
+            extras[3] = None
         if altitude is not None and not math.isfinite(altitude):altitude=None
         if stamp is not None:
             if first is None:
@@ -394,6 +406,9 @@ def summarize_track_samples(samples, summary=None):
             keep_telemetry_sample(summary,[round(FIT_EPOCH.timestamp()+stamp),round(lat,6),round(lon,6),speed,*extras,altitude])
         yield lat, lon, stamp
     if summary is not None:
+        if temperature_count:
+            summary.setdefault("avg_temp_c", round(temperature_sum / temperature_count, 1))
+            summary.setdefault("max_temp_c", max_temperature)
         if not summary.get("elapsed_seconds") and first is not None and last is not None and last > first:
             summary["elapsed_seconds"] = round(last - first)
         if not summary.get("moving_seconds") and moving_count >= 2:
@@ -465,11 +480,14 @@ def points_tcx(stream, summary=None):
                 for child in element.iter():
                     field = child.tag.rsplit("}", 1)[-1]
                     if field == "LatitudeDegrees" and child.text:
-                        lat = float(child.text)
+                        try:lat = float(child.text)
+                        except ValueError:pass
                     elif field == "LongitudeDegrees" and child.text:
-                        lon = float(child.text)
+                        try:lon = float(child.text)
+                        except ValueError:pass
                     elif field == "AltitudeMeters" and child.text:
-                        altitude = float(child.text)
+                        try:altitude = float(child.text)
+                        except ValueError:pass
                     elif field == "Time" and child.text:
                         stamp = parse_track_timestamp(child.text)
                     elif field in ('Value','HeartRateBpm') and child.text and child.tag.endswith('Value'):
@@ -687,7 +705,9 @@ def decode_track(stream, filename, summary=None):
             remaining = 25.0
             continue
         length = haversine(prev, current)
-        if length > 2000.0:
+        if length > 2000.0 or abs(current[1] - prev[1]) > 180:
+            if length <= 2000.0:
+                distance_total += length
             if last_emit is not None and haversine(last_emit, prev) > 0.3:
                 append(prev)
             packed.extend(struct.pack("<ii", 2147483647, 2147483647))
@@ -709,6 +729,14 @@ def decode_track(stream, filename, summary=None):
         prev = current
     if prev is not None and last_emit is not None and haversine(last_emit, prev) > 0.3:
         append(prev)
+    if summary is not None:
+        final_sample = summary.pop("_last_sample", None)
+        if final_sample is not None:
+            samples = summary["_telemetry"]
+            if len(samples) >= 5000:
+                samples[-1] = final_sample
+            else:
+                samples.append(final_sample)
     if summary is not None and first_stamp is not None:
         summary["_fit_start_utc"] = FIT_EPOCH.timestamp() + first_stamp
     if count < 2:
@@ -727,7 +755,10 @@ def parse_date(value):
         except ValueError:
             continue
     if len(value) >= 10 and value[4:5] == "-" and value[7:8] == "-":
-        return value[:10]
+        try:
+            return dt.date.fromisoformat(value[:10]).isoformat()
+        except ValueError:
+            return None
     return None
 
 
@@ -738,6 +769,14 @@ def csv_number(value):
         result = float(str(value).replace(",", "").strip())
         return result if math.isfinite(result) and result >= 0 else None
     except ValueError:
+        return None
+
+
+def csv_temperature(value):
+    try:
+        number = float(value)
+        return number if -80 <= number < 100 else None
+    except (TypeError, ValueError):
         return None
 
 
@@ -780,7 +819,7 @@ def metadata_from_csv(stream):
             parsed = parser(value)
             if parsed is None:
                 continue
-            if parsed > 0:
+            if parsed != 0:
                 return parsed
             zero = parsed
         return zero
@@ -805,9 +844,9 @@ def metadata_from_csv(stream):
             "avg_speed": numeric(row, csv_number, "Average Speed"),
             "avg_power": numeric(row, csv_number, "Average Power", "Average Watts", "Avg Power"),
             "calories_kcal": numeric(row, csv_number, "Calories", "Calories Burned"),
-            "avg_temp_c": numeric(row, csv_number, "Average Temperature", "Avg Temperature"),
-            "max_temp_c": numeric(row, csv_number, "Max Temperature", "Maximum Temperature"),
-            "weather_temp_c": numeric(row, csv_number, "Weather Temperature"),
+            "avg_temp_c": numeric(row, csv_temperature, "Average Temperature", "Avg Temperature"),
+            "max_temp_c": numeric(row, csv_temperature, "Max Temperature", "Maximum Temperature"),
+            "weather_temp_c": numeric(row, csv_temperature, "Weather Temperature"),
             "wind_speed_mps": numeric(row, csv_number, "Wind Speed"),
             "wind_gust_mps": numeric(row, csv_number, "Wind Gust"),
             "humidity_pct": numeric(row, csv_number, "Humidity"),
@@ -945,8 +984,13 @@ def garmin_safe_filename(filename):
 
 def apply_metadata(con, lookup):
     updates = 0
-    for ident, filename in con.execute("SELECT id,filename FROM activities"):
+    records = con.execute("SELECT id,filename,day FROM activities").fetchall()
+    names = Counter(filename.casefold() for _,filename,_ in records)
+    dates = Counter((filename.casefold(),day) for _,filename,day in records)
+    for ident, filename, day in records:
         info = get_metadata(filename, lookup)
+        if names[filename.casefold()] > 1 and (not day or info.get('day') != day or dates[filename.casefold(),day] != 1):
+            continue
         if not info:
             continue
         restore_global_baseline(con,ident)
@@ -966,8 +1010,8 @@ def apply_metadata(con, lookup):
         extra_update=[info.get(field) for field in ADV_NUM_FIELDS]
         extra_update.append((info.get("weather_condition") or None))
         con.execute("UPDATE activities SET "+", ".join(field+"=COALESCE(?,"+field+")" for field in ADV_NUM_FIELDS+("weather_condition",)) + " WHERE id=?",extra_update+[ident])
-         
-         
+
+
         seed_source_version(con,ident)
         strava_id=strava_activity_id(filename)
         if strava_id:
@@ -985,14 +1029,23 @@ def apply_metadata(con, lookup):
 def get_metadata(filename, lookup):
     name = filename.replace("\\", "/")
     base = name.rsplit("/", 1)[-1]
-    ident = re.match(r"^(\d{7,})(?:\.|_|$)", base)
-    return (lookup.get(name.casefold()) or lookup.get(base.casefold()) or (lookup.get("id:" + ident.group(1)) if ident else None) or {})
+    ident = strava_activity_id(name)
+    return (lookup.get(name.casefold()) or lookup.get(base.casefold()) or (lookup.get("id:" + ident) if ident else None) or {})
 
 
 def strava_activity_id(filename):
     name = filename.replace("\\", "/").rsplit("/", 1)[-1]
     match = re.match(r"^(\d{7,})(?:\.|_|$)", name)
-    return match.group(1) if match else None
+    if not match:
+        return None
+    ident = match.group(1)
+    if len(ident) == 8 and ident.startswith(("19", "20")):
+        try:
+            dt.datetime.strptime(ident, "%Y%m%d")
+            return None
+        except ValueError:
+            pass
+    return ident
 
 
 ADV_NUM_FIELDS=("calories_kcal","avg_temp_c","max_temp_c","weather_temp_c","wind_speed_mps","wind_gust_mps","humidity_pct","avg_cadence","max_power","max_cadence","total_cycles","normalized_power","training_stress_score","intensity_factor","max_heart_rate")
@@ -1054,7 +1107,6 @@ def init_db():
         con.execute("CREATE TABLE IF NOT EXISTS heatmap_view_cache (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, digest TEXT NOT NULL, payload BLOB NOT NULL, used INTEGER NOT NULL DEFAULT 0)")
 
 
-
 DEFAULT_APPEARANCE = {"mode":"dark","online":True,"palette":"classic","routes":True,"heat":True,"radius":5,"definition":78,"intensity":120,"opacity":84,"bike_routes":True,"bike_tint_color":"#54dc96"}
 
 
@@ -1098,8 +1150,8 @@ def load_appearance():
         if not result:
             return None
         saved = json.loads(result[0])
-         
-         
+
+
         if isinstance(saved, dict) and 'bike_tint_color' not in saved:
             legacy_color = saved.get('bike_path_color')
             if isinstance(legacy_color, str) and re.fullmatch(r'#[0-9a-fA-F]{6}', legacy_color):
@@ -1176,8 +1228,6 @@ def recover_xml_telemetry(stream, filename):
     return {'_telemetry':summary.get('_telemetry',[])}
 
 
- 
- 
 SOURCE_CHOICE_FIELDS = ('name','sport','day','bike','gear_id','recorded_distance_m',
     'moving_seconds','elapsed_seconds','elevation_m','avg_speed','max_speed',
     'avg_heart_rate','avg_power')+ADV_NUM_FIELDS+('weather_condition',)
@@ -1187,6 +1237,8 @@ def source_provider(label):
     path=str(label).replace('\\','/').lower()
     if path.startswith('garmin/') or path.startswith('garmin-') or 'garmin' in path:
         return 'Garmin'
+    if re.match(r'^\d{8}[._]',Path(path).name) and not strava_activity_id(path):
+        return 'Imported file'
     if path.startswith(('activities/','strava/','strava-archive/')) or re.search(r'(?:^|/)(?:[0-9]{7,}|strava)[^/]*\.(?:gpx|fit|tcx)',path):
         return 'Strava'
     return 'Imported file'
@@ -1278,8 +1330,6 @@ def apply_source_choices(con,activity_id):
                         (activity_id,source[0],source[1]))
 
 
- 
- 
 SOURCE_PREFERENCE_FIELDS = SOURCE_CHOICE_FIELDS + ('route','telemetry')
 SOURCE_PREFERENCE_PROVIDERS = ('Auto','Garmin','Strava','Imported file')
 SOURCE_BASELINE_FIELDS = SOURCE_CHOICE_FIELDS + ('moving_source','elevation_source')
@@ -1316,9 +1366,8 @@ def source_preference_review(con):
 def capture_global_baseline(con,activity_id,replace=False):
     old=con.execute('SELECT coordinates,telemetry FROM activity_source_baselines WHERE activity_id=?',(activity_id,)).fetchone()
     if not replace and old:return
-     
-     
-     
+
+
     fields=','.join(SOURCE_BASELINE_FIELDS)
     values=con.execute('SELECT '+fields+' FROM activities WHERE id=?',(activity_id,)).fetchone()
     if values is None:return
@@ -1362,8 +1411,8 @@ def restore_global_baseline(con,activity_id):
             con.execute('UPDATE activities SET coordinates=?,'+','.join(k+'=?' for k in keys)+' WHERE id=?',
                         (baseline[1],)+tuple(route[k] for k in keys)+(activity_id,))
     if not repaired and baseline[3] is not None and baseline[4] is not None:
-         
-         
+
+
         con.execute('INSERT INTO activity_telemetry(activity_id,payload,sample_count) VALUES(?,?,?) ON CONFLICT(activity_id) DO UPDATE SET payload=excluded.payload,sample_count=excluded.sample_count',
                     (activity_id,baseline[3],baseline[4]))
     return True
@@ -1588,35 +1637,44 @@ def enrich_matching_recording(con, row_id, info, activity_id):
         except (TypeError,ValueError,zlib.error):stored=[]
         richness=lambda data:sum(any(len(sample)>i and sample[i] is not None for sample in data) for i in range(3,9))
         if not stored or richness(fresh)>richness(stored):store_telemetry(con,row_id,info)
-    reapply_activity_override(con,row_id)
-    con.commit()
 
 
 def insert_activity(con, source, source_key, stream, info, garmin_index=None):
     filename = source.replace("\\", "/")
+    embedded = {}
+    geometry = decode_track(stream, filename, embedded)
+    if geometry is None:
+        return "no-gps"
+    with con:
+        outcome = save_activity(con, filename, source_key, info, garmin_index, embedded, geometry)
+    clear_render_caches()
+    return outcome
+
+
+def save_activity(con, filename, source_key, info, garmin_index, embedded, geometry):
     activity_id = strava_activity_id(filename)
-    existing = con.execute("SELECT id,moving_seconds,elapsed_seconds,elevation_m,recorded_distance_m,day,avg_speed,max_speed,avg_power FROM activities WHERE unique_key=?", (source_key,)).fetchone()
+    existing = con.execute("SELECT id FROM activities WHERE unique_key=?", (source_key,)).fetchone()
     if not existing and activity_id:
-        existing = con.execute("SELECT id,moving_seconds,elapsed_seconds,elevation_m,recorded_distance_m,day,avg_speed,max_speed,avg_power FROM activities WHERE activity_id=? ORDER BY id LIMIT 1", (activity_id,)).fetchone()
+        existing = con.execute("SELECT id FROM activities WHERE activity_id=? ORDER BY id LIMIT 1", (activity_id,)).fetchone()
     if not existing:
-        existing = con.execute("SELECT id,moving_seconds,elapsed_seconds,elevation_m,recorded_distance_m,day,avg_speed,max_speed,avg_power FROM activities WHERE filename=? ORDER BY id LIMIT 1", (filename,)).fetchone()
+        candidates = con.execute("SELECT a.id,t.payload FROM activities a LEFT JOIN activity_telemetry t ON t.activity_id=a.id WHERE a.filename=? AND a.coordinates=? AND a.day IS ?", (filename,geometry[0],info.get('day') or geometry[3]))
+        samples = embedded.get('_telemetry') or []
+        for ident, payload in candidates:
+            previous = json.loads(zlib.decompress(payload)) if payload else []
+            if (not previous and not samples) or (previous and samples and previous[0][0] == samples[0][0]):
+                existing = (ident,)
+                break
     if existing:
-         
-         
-         
-         
         row_id=existing[0]
         seed_source_version(con,row_id)
         restore_global_baseline(con,row_id)
-        embedded={}
-        geometry=decode_track(stream,filename,embedded)
-        if geometry is not None and filename.lower().endswith(('.fit','.fit.gz')):
+        if filename.lower().endswith(('.fit','.fit.gz')):
             match=matching_garmin_summary(garmin_index,embedded.get('_fit_start_utc'),geometry[-1])
         else:
             match={}
         imported={**embedded,**match,**{k:v for k,v in info.items() if v is not None and v!=''}}
-         
-         
+
+
         record_source_version(con,row_id,source_key,filename,imported,geometry)
         if imported:
             enrich_matching_recording(con,row_id,imported,activity_id)
@@ -1625,16 +1683,9 @@ def insert_activity(con, source, source_key, stream, info, garmin_index=None):
         apply_source_choices(con,row_id)
         if con.execute('SELECT 1 FROM activity_source_baselines WHERE activity_id=?',(row_id,)).fetchone():capture_global_baseline(con,row_id,replace=True)
         apply_global_source_preferences(con,row_id)
-        reapply_activity_override(con,row_id)  
-        con.commit()
-        clear_render_caches()
+        reapply_activity_override(con,row_id)
         return 'enriched'
-    embedded = {}
-    result = decode_track(stream, filename, embedded)
-    info = {**embedded, **{k: v for k, v in info.items() if v is not None and v != ""}}
-    if result is None:
-        return "no-gps"
-    compressed, count, bbox, day, distance = result
+    compressed, count, bbox, day, distance = geometry
     match = matching_garmin_summary(garmin_index, embedded.get("_fit_start_utc"), distance)
     info = {**embedded, **match, **{k: v for k, v in info.items() if v is not None and v != ""}}
     duplicate=matching_existing_recording(con,info,info.get('day') or day,distance)
@@ -1642,12 +1693,12 @@ def insert_activity(con, source, source_key, stream, info, garmin_index=None):
         seed_source_version(con,duplicate)
         restore_global_baseline(con,duplicate)
         enrich_matching_recording(con,duplicate,info,activity_id)
-        record_source_version(con,duplicate,source_key,filename,info,result)
+        record_source_version(con,duplicate,source_key,filename,info,geometry)
         apply_source_choices(con,duplicate)
         if con.execute('SELECT 1 FROM activity_source_baselines WHERE activity_id=?',(duplicate,)).fetchone():capture_global_baseline(con,duplicate,replace=True)
         apply_global_source_preferences(con,duplicate)
-        con.commit()
-        return 'skipped' 
+        reapply_activity_override(con,duplicate)
+        return 'skipped'
     name = info.get("name") or Path(filename).name.split(".")[0]
     sport = info.get("sport") or "Unknown"
     info.setdefault('name',name)
@@ -1657,14 +1708,12 @@ def insert_activity(con, source, source_key, stream, info, garmin_index=None):
     activity_row=con.execute("SELECT id FROM activities WHERE unique_key=?",(source_key,)).fetchone()
     if activity_row:
         store_telemetry(con,activity_row[0],info)
-        record_source_version(con,activity_row[0],source_key,filename,info,result)
+        record_source_version(con,activity_row[0],source_key,filename,info,geometry)
     values=[info.get(field) for field in ADV_NUM_FIELDS]+[(info.get("weather_condition") or None)]
     con.execute("UPDATE activities SET "+", ".join(field+"=?" for field in ADV_NUM_FIELDS+("weather_condition",))+", fit_extended_checked=? WHERE id=(SELECT id FROM activities WHERE unique_key=?)",values+[1 if filename.lower().endswith((".fit", ".fit.gz")) else 0,source_key])
     if activity_row:
         apply_source_choices(con,activity_row[0])
         apply_global_source_preferences(con,activity_row[0])
-    con.commit()
-    clear_render_caches()
     return "added"
 
 
@@ -1766,8 +1815,10 @@ def import_job(path, display_name):
                 set_job(total=1, message="Reading activity")
                 size = os.stat(path).st_size
                 with open(path, "rb") as digest_source:
-                    prefix_hash = hashlib.sha256(digest_source.read(1024 * 1024)).hexdigest()
-                key = hashlib.sha256((display_name.casefold() + ":" + str(size) + ":" + prefix_hash).encode()).hexdigest()
+                    digest = hashlib.sha256()
+                    for block in iter(lambda: digest_source.read(1024 * 1024), b""):
+                        digest.update(block)
+                key = hashlib.sha256((display_name.casefold() + ":" + str(size) + ":" + digest.hexdigest()).encode()).hexdigest()
                 with open(path, "rb") as file:
                     outcome = insert_activity(con, display_name, key, file, {})
                 if outcome == "added":
@@ -1794,7 +1845,6 @@ def import_job(path, display_name):
             pass
 
 
-
 def sniff_gps_name(original, path):
     if not original.casefold().endswith('.gps'):
         return original
@@ -1805,7 +1855,7 @@ def sniff_gps_name(original, path):
     if b'<gpx' in cleaned:return original+'.gpx'
     if b'<trainingcenterdatabase' in cleaned:return original+'.tcx'
     if b'<kml' in cleaned:return original+'.kml'
-    if b'"featurecollection"' in cleaned or b'"linestring"' in cleaned:return original+'.geojson'
+    if any(kind in cleaned for kind in (b'"featurecollection"',b'"linestring"',b'"multilinestring"',b'"geometrycollection"')):return original+'.geojson'
     raise ValueError('Unrecognized .gps encoding; supported file contents are FIT, GPX, TCX, KML or GeoJSON')
 
 def garmin_usb_archive_directory():
@@ -1898,8 +1948,6 @@ def garmin_usb_copy(source, archive):
             os.unlink(temporary)
 
 
-
- 
 WATCH_LOCK = threading.Lock()
 WATCH_PICK_LOCK = threading.Lock()
 WATCH_SEEN = {}
@@ -1996,17 +2044,7 @@ def watch_folder_scan():
                 for index,(source,fingerprint) in enumerate(candidates,1):
                     set_job(processed=index-1,message=source.name[:100])
                     try:
-                        display=source.name
-                        if display.casefold().endswith('.gps'):
-                            with source.open('rb') as inspect:
-                                header=inspect.read(4096)
-                            stripped=header.lstrip(b'\xef\xbb\xbf \r\n\t')
-                            if len(header)>=12 and header[8:12]==b'.FIT':display=source.name+'.fit'
-                            elif b'<gpx' in stripped.lower():display=source.name+'.gpx'
-                            elif b'<trainingcenterdatabase' in stripped.lower():display=source.name+'.tcx'
-                            elif b'<kml' in stripped.lower():display=source.name+'.kml'
-                            elif b'"featurecollection"' in stripped.lower() or b'"linestring"' in stripped.lower():display=source.name+'.geojson'
-                            else:raise ValueError('Unrecognized .gps encoding; supported file contents are FIT, GPX, TCX, KML or GeoJSON')
+                        display=sniff_gps_name(source.name,source)
                         with source.open('rb') as stream:
                             hasher=hashlib.sha256()
                             while True:
@@ -2021,11 +2059,14 @@ def watch_folder_scan():
                         elif outcome=='no-gps':no_gps+=1
                         else:skipped+=1
                         con.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES (?,?)",(watch_seen_key(folder_name,source),'{}:{}'.format(*fingerprint)))
-                    except (ValueError,OSError,EOFError,sqlite3.Error,gzip.BadGzipFile,ET.ParseError) as exc:
+                    except (ValueError,OSError,EOFError,sqlite3.Error,zipfile.BadZipFile,ET.ParseError,csv.Error,zlib.error,OverflowError,struct.error) as exc:
+                        if not isinstance(exc,(OSError,sqlite3.Error)) or isinstance(exc,gzip.BadGzipFile):
+                            with WATCH_LOCK:WATCH_SEEN[(folder_name,str(source))]=fingerprint
                         failed+=1
                         print('[LibreHeatmaps] Watched folder import skipped {}: {}'.format(source.name,exc),flush=True)
-                    finally:
+                    else:
                         with WATCH_LOCK:WATCH_SEEN[(folder_name,str(source))]=fingerprint
+                    finally:
                         set_job(processed=index,added=added,skipped=skipped,no_gps=no_gps,failed=failed)
                 con.execute('INSERT INTO import_history(imported_at,label,added,skipped,no_gps,failed,updated) VALUES(?,?,?,?,?,?,?)',
                     (dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),'Watched folder',added,skipped,no_gps,failed,0))
@@ -2048,8 +2089,6 @@ def watch_folder_loop():
         time.sleep(15)
 
 
- 
- 
 GARMIN_PERSONAL_BASE = 'https://personal.connectapi.garmin.com'
 GARMIN_PERSONAL_KEY_NAME = 'garmin-personal-api.key'
 GARMIN_SYNC_LOCK = threading.Lock()
@@ -2059,8 +2098,8 @@ GARMIN_LAST_ATTEMPT_MONO = 0.0
 GARMIN_TOKEN_LOCK = threading.Lock()
 GARMIN_TOKEN_CACHE = {'key_fingerprint': None, 'bearer': '', 'expires_at': 0}
 GARMIN_HISTORY_PAGE_SIZE = 100
- 
- 
+
+
 GARMIN_HISTORY_RETRY_SECONDS = 900
 GARMIN_HISTORY_RATE_LIMIT_SECONDS = 3600
 GARMIN_HISTORY_REQUEST_DELAY_SECONDS = 1.0
@@ -2078,7 +2117,6 @@ def garmin_clear_token():
         GARMIN_TOKEN_CACHE.update(key_fingerprint=None, bearer='', expires_at=0)
 
 
-
 def garmin_personal_key_path():
     return DB_PATH.parent / GARMIN_PERSONAL_KEY_NAME
 
@@ -2091,15 +2129,15 @@ def garmin_personal_key():
 
 
 def garmin_history_state():
-     
-     
+
+
     with db_connect() as con:
         rows=dict(con.execute("SELECT key,value FROM app_settings WHERE key LIKE 'garmin_history_%'"))
     def nonnegative(key, default=0):
         try:return max(0,int(rows.get(key,str(default))))
         except (TypeError,ValueError):return default
-     
-     
+
+
     last_message = rows.get('garmin_history_message', '')
     resume_at = nonnegative('garmin_history_next_after')
     if 'Next batch scheduled' in last_message:
@@ -2134,7 +2172,7 @@ def garmin_history_start():
     state=garmin_history_state()
     if state['completed']:
         garmin_history_write(cursor=0,reviewed=0,imported=0,completed=0)
-     
+
     due=state['next_after'] if state['next_after']>time.time() else 0
     garmin_history_write(active=1,next_after=due,message='Importing full Garmin account history continuously…' if not due else 'Garmin requested a cooldown. Full history will resume after the retry window.')
     return garmin_history_state()
@@ -2177,13 +2215,13 @@ def garmin_personal_store_key(value):
         if os.path.exists(temp):
             os.unlink(temp)
     garmin_clear_token()
-     
-     
+
+
     if previous_key != value:
         garmin_history_write(active=0,completed=0,cursor=0,reviewed=0,imported=0,next_after=0,message='Not started for this Garmin connection.')
     global GARMIN_LAST_ATTEMPT_MONO
     with GARMIN_SCHEDULE_LOCK:
-        GARMIN_LAST_ATTEMPT_MONO = 0.0   
+        GARMIN_LAST_ATTEMPT_MONO = 0.0
     with GARMIN_STATUS_LOCK:
         GARMIN_STATUS.update(message='Garmin key saved locally but not yet verified. Select Sync now to test access.', last_sync=None, last_attempt=None, authenticated=False, first_error='')
     return garmin_personal_status()
@@ -2191,8 +2229,8 @@ def garmin_personal_store_key(value):
 
 def garmin_personal_disconnect():
     garmin_history_write(active=0,next_after=0,message='Historical import paused because Garmin was disconnected.')
-     
-     
+
+
     garmin_personal_key_path().unlink(missing_ok=True)
     garmin_clear_token()
     global GARMIN_LAST_ATTEMPT_MONO
@@ -2231,7 +2269,7 @@ def garmin_personal_http(method, route, token, *, limit=8*1024*1024, accept="*/*
 
 
 def garmin_personal_access_token(api_key, force_refresh=False):
-     
+
     fingerprint = hashlib.sha256(api_key.encode('ascii')).hexdigest()
     with GARMIN_TOKEN_LOCK:
         if (not force_refresh and GARMIN_TOKEN_CACHE['key_fingerprint'] == fingerprint
@@ -2258,7 +2296,6 @@ def garmin_personal_access_token(api_key, force_refresh=False):
 
 
 def garmin_personal_activity_ids(bearer, max_items=25):
-    """Fill the configured recent window even when Garmin serves short pages."""
     if type(max_items) is not int or not 1 <= max_items <= 100:
         raise ValueError("Garmin recent activity count must be from 1 to 100")
     found = []
@@ -2303,7 +2340,7 @@ def garmin_personal_activity_page(bearer, start, limit=GARMIN_HISTORY_PAGE_SIZE)
 
 
 def garmin_retry_auth_request(callback, api_key, bearer):
-     
+
     try:
         return callback(bearer),bearer
     except GarminPersonalHTTPError as exc:
@@ -2314,8 +2351,8 @@ def garmin_retry_auth_request(callback, api_key, bearer):
 
 
 def garmin_personal_save_fit(folder_name, activity_id, source_name, raw):
-     
-     
+
+
     folder=Path(folder_name)
     if not folder.is_dir() or folder.is_symlink():
         raise ValueError('The selected activity folder is no longer available')
@@ -2376,14 +2413,14 @@ def garmin_personal_import_zip(con, content, activity_id, destination=None):
                     con.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES (?,?)",(watch_seen_key(destination,target),'{}:{}'.format(*seen)))
                     with WATCH_LOCK:WATCH_SEEN[(destination,str(target))]=seen
                 except (OSError,ValueError):
-                     
+
                     save_failures+=1
     return added,skipped,no_gps,stored,save_failures
 
 
 def garmin_local_activity_ids(con):
-     
-     
+
+
     present=set()
     for (filename,) in con.execute("SELECT filename FROM activities WHERE filename LIKE 'Garmin/%' OR filename LIKE 'Garmin-%'"):
         match=re.match(r"(?i)^garmin[/\-]([0-9]{1,18})-",filename)
@@ -2415,7 +2452,7 @@ def garmin_personal_sync_job():
         try:
             folder_name=load_watch_folder()
             if folder_name and (not Path(folder_name).is_dir() or Path(folder_name).is_symlink()):
-                 
+
                 folder_warning=' Selected activity folder unavailable; originals were not saved there.'
                 folder_name=''
             folder_id=hashlib.sha256(folder_name.encode('utf-8')).hexdigest() if folder_name else ''
@@ -2426,8 +2463,8 @@ def garmin_personal_sync_job():
             with GARMIN_STATUS_LOCK:
                 GARMIN_STATUS.update(authenticated=True,discovered=discovered,message='Garmin access verified; comparing {} recent activities…'.format(discovered))
             with db_connect() as con:
-                 
-                 
+
+
                 local_ids=garmin_local_activity_ids(con)
                 stored=dict(con.execute("SELECT key,value FROM app_settings WHERE key LIKE 'garmin_personal_saved:%' OR key LIKE 'garmin_personal_nogps:%'"))
                 pending=[aid for aid in reversed(ids) if
@@ -2446,8 +2483,8 @@ def garmin_personal_sync_job():
                         content,bearer=garmin_retry_auth_request(callback,key,bearer)
                         a,s,n,stored_count,save_error_count=garmin_personal_import_zip(con,content,aid,folder_name or None)
                         added+=a;skipped+=s;no_gps+=n;saved+=stored_count;save_failures+=save_error_count
-                         
-                         
+
+
                         con.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES (?,?)",('garmin_personal_synced:'+str(aid),dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')))
                         if n and not a and not s:
                             con.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES (?,?)",('garmin_personal_nogps:'+str(aid),'1'))
@@ -2462,7 +2499,7 @@ def garmin_personal_sync_job():
                             first_error='Activity {}: {}'.format(aid,str(exc)[:115])
                         con.rollback()
                         if isinstance(exc,GarminPersonalHTTPError) and exc.status_code==429:
-                             
+
                             break
                     set_job(processed=index,added=added,skipped=skipped,failed=failed,no_gps=no_gps)
                 if pending:
@@ -2483,7 +2520,7 @@ def garmin_personal_sync_job():
                 GARMIN_STATUS.update(running=False,last_sync=dt.datetime.now().isoformat(timespec='seconds'),message=message,added=added,skipped=skipped,failed=failed,checked=checked,discovered=discovered,stored=saved,first_error=first_error,authenticated=True)
             if added:start_heat_warmup()
         except Exception as exc:
-             
+
             message='Garmin '+stage+' failed: '+str(exc)[:160]
             set_job(status='error',message=message)
             with GARMIN_STATUS_LOCK:
@@ -2496,12 +2533,10 @@ def garmin_personal_sync_job():
         GARMIN_SYNC_LOCK.release()
 
 
-
 def garmin_personal_history_job():
     global GARMIN_LAST_ATTEMPT_MONO
-     
-     
-     
+
+
     if not GARMIN_SYNC_LOCK.acquire(blocking=False):
         return
     try:
@@ -2583,7 +2618,7 @@ def garmin_personal_history_job():
                                 accept='application/zip, application/x-zip-compressed, application/octet-stream')
                             content, bearer = garmin_retry_auth_request(callback, key, bearer)
                         except (ValueError, OSError, EOFError) as exc:
-                             
+
                             delay = (GARMIN_HISTORY_RATE_LIMIT_SECONDS if isinstance(exc, GarminPersonalHTTPError)
                                      and exc.status_code == 429 else GARMIN_HISTORY_RETRY_SECONDS)
                             unauthorized = isinstance(exc, GarminPersonalHTTPError) and exc.status_code in (401, 403)
@@ -2675,8 +2710,8 @@ def garmin_auto_sync_due(now=None):
 
 
 def garmin_personal_loop():
-     
-     
+
+
     while True:
         delay = 15
         try:
@@ -2692,7 +2727,7 @@ def garmin_personal_loop():
                         elif garmin_auto_sync_due():
                             garmin_personal_sync_job()
                 elif garmin_auto_sync_due():
-                    delay = 12   
+                    delay = 12
         except Exception as exc:
             print('[LibreHeatmaps] Garmin sync loop: {}'.format(type(exc).__name__),flush=True)
             delay = 60
@@ -2735,7 +2770,7 @@ def garmin_usb_import_job(device_id, roots=None):
         start_heat_warmup()
     except Exception as exc:
         set_job(status="error", message=str(exc)[:320])
-    
+
 
 EDITABLE_ACTIVITY_FIELDS = ('name','sport','day','bike','gear_id','recorded_distance_m','moving_seconds','elapsed_seconds','elevation_m','avg_speed','max_speed','avg_heart_rate','avg_power','avg_cadence','calories_kcal','avg_temp_c','max_temp_c','weather_temp_c','wind_speed_mps','wind_gust_mps')
 
@@ -2808,12 +2843,11 @@ def reapply_activity_override(con, activity_id):
     record=con.execute('SELECT originals,values_json FROM activity_overrides WHERE activity_id=?',(activity_id,)).fetchone()
     if record:
         originals=json.loads(record[0]);values=json.loads(record[1])
-         
-         
+
+
         updated=[k for k in EDITABLE_ACTIVITY_FIELDS if k in values and values[k]!=originals.get(k)]
         if updated:
             con.execute('UPDATE activities SET '+','.join(k+'=?' for k in updated)+' WHERE id=?',tuple(values[k] for k in updated)+(activity_id,))
-
 
 
 def estimate_activity_speeds(activity_id):
@@ -3023,7 +3057,6 @@ def statistics():
     return {"count": count, "mapped_gps_count":count, "points": points, "bounds": [west, south, east, north] if count else None, "focus_bounds":focus, "types": types, "bikes": [b[0] for b in bikes], "first": first, "last": last, "first_launch":first_launch}
 
 
-
 def set_anomaly_filter(enabled):
     with db_connect() as con:
         con.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES ('filter_speed_anomalies',?)", ('1' if enabled else '0',))
@@ -3095,7 +3128,6 @@ def load_garmin_recent_count():
 
 
 def provider_auto_sync_enabled(provider):
-    """Persistent per-account scheduler preference; missing means legacy enabled."""
     if provider not in ('garmin', 'strava'):
         raise ValueError('Unknown sync provider')
     with db_connect() as con:
@@ -3166,10 +3198,6 @@ def store_all_settings(payload):
     return {'appearance':appearance,**{k:payload[k] for k in ('filter_speed_anomalies','filter_speed_smart','advanced_data')},'speed_threshold_mph':threshold,'garmin_sync_minutes':interval,'garmin_recent_count':garmin_count,'garmin_auto_sync_enabled':provider_auto_sync_enabled('garmin'),'strava_auto_sync_enabled':provider_auto_sync_enabled('strava'),'strava_sync_minutes':strava_interval,'strava_recent_count':recent_count,'display_units':payload['display_units'],'watch_folder':watch_folder,'activity_focus':activity_focus}
 
 
- 
- 
- 
- 
 STRAVA_PROFILE_NAME = 'Strava-Browser-Session'
 STRAVA_RECONNECT_KEY = 'strava_browser_reconnect_required'
 
@@ -3209,8 +3237,8 @@ def strava_connected():
 
 
 def strava_require_reconnect():
-     
-     
+
+
     if STRAVA_STOP.is_set():return
     with db_connect() as con:
         still_connected=con.execute("SELECT value FROM app_settings WHERE key='strava_browser_connected'").fetchone()
@@ -3259,7 +3287,7 @@ def strava_status():
 
 
 def strava_browser_executable():
-     
+
     guesses = []
     if os.name == 'nt':
         for base in (os.environ.get('PROGRAMFILES'), os.environ.get('PROGRAMFILES(X86)'), os.environ.get('LOCALAPPDATA')):
@@ -3291,12 +3319,12 @@ def strava_start_browser(*, visible):
     startup = None
     if not visible:
         if os.name == 'nt':
-             
-             
+
+
             command += ['--start-minimized', '--window-position=-32000,-32000']
             startup = subprocess.STARTUPINFO()
             startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startup.wShowWindow = 0   
+            startup.wShowWindow = 0
         else:
             command += ['--headless=new', '--disable-gpu']
     command.append(STRAVA_TRAINING_URL)
@@ -3330,16 +3358,14 @@ def strava_start_browser(*, visible):
             raise ValueError('Could not start the dedicated Strava browser. Close other LibreHeatmaps Strava windows and try again')
         return proc, port
     except Exception:
-         
+
         strava_end_browser(proc)
         raise
 
 
-
 def strava_hide_sync_browser(proc):
-     
-     
-     
+
+
     if os.name != 'nt':
         return
     try:
@@ -3357,22 +3383,21 @@ def strava_hide_sync_browser(proc):
             owner = wintypes.DWORD(0)
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
             if owner.value == proc.pid and user32.IsWindowVisible(hwnd):
-                user32.ShowWindowAsync(hwnd, 0)   
+                user32.ShowWindowAsync(hwnd, 0)
             return 1
         callback = callback_type(hide_window)
         while proc.poll() is None:
             user32.EnumWindows(callback, 0)
             time.sleep(.12)
     except (AttributeError, OSError, TypeError, ValueError):
-         
+
         return
 
 def strava_end_browser(proc, *, graceful=False):
     global STRAVA_BROWSER_PROCESS
     if proc is not None and proc.poll() is None:
-         
-         
-         
+
+
         if graceful:
             try:
                 proc.wait(timeout=8)
@@ -3390,8 +3415,8 @@ def strava_end_browser(proc, *, graceful=False):
 
 
 def strava_browser_target(port):
-     
-     
+
+
     expected = urlparse(STRAVA_TRAINING_URL).hostname or ''
     expected_hosts={expected,'strava.com','www.strava.com'} if expected else set()
     deadline=time.monotonic()+12
@@ -3409,8 +3434,8 @@ def strava_browser_target(port):
                 actual=item.get('url','')
                 parsed=urlparse(actual)
                 if expected and parsed.hostname in expected_hosts:
-                     
-                     
+
+
                     if parsed.path.rstrip('/')==urlparse(STRAVA_TRAINING_URL).path.rstrip('/'):
                         return url
                     if not strava_target:strava_target=url
@@ -3425,8 +3450,8 @@ def strava_browser_target(port):
 
 
 class StravaDevTools:
-     
-     
+
+
     def __init__(self, ws_url):
         parsed = urlparse(ws_url)
         if parsed.scheme != 'ws' or parsed.hostname != '127.0.0.1' or not parsed.port:
@@ -3518,11 +3543,6 @@ def strava_signin_page(state):
     return bool(state.get('password') or path in ('/login', '/session/new', '/signin', '/sign-in') or path.startswith('/login/'))
 
 
-
- 
- 
- 
- 
 STRAVA_PAGE_SCAN_JS = r'''(function(advance) {
   const table = [...document.querySelectorAll('table')].find(t =>
     t.querySelector('a[href*="/activities/"]'));
@@ -3566,9 +3586,8 @@ def strava_visible_activity_page(cdp, *, advance=False):
 
 
 def strava_extend_recent_activity_ids(cdp, initial_ids, *, target=25):
-     
-     
-     
+
+
     found=list(dict.fromkeys(initial_ids))[:target]
     if len(found)>=target:return found
     last_change=time.monotonic()
@@ -3613,8 +3632,8 @@ def strava_recent_activity_ids(cdp, *, sign_in=False, target=None):
         target = 10 if sign_in else strava_recent_count()
     if type(target) is not int or not 1 <= target <= 50:
         raise ValueError('Strava recent activity count must be from 1 to 50')
-     
-     
+
+
     script = r'''JSON.stringify({href:location.href,ids:[...new Set(Array.from(document.querySelectorAll('a[href*="/activities/"]')).map(a=>{let m=a.href.match(/\/activities\/(\d+)/);return m?m[1]:null}).filter(Boolean))].slice(0,50),ready:document.readyState,password:[...document.querySelectorAll('input[type="password"]')].some(el=>el.getClientRects().length>0 && getComputedStyle(el).visibility!=='hidden')})'''
     deadline=time.monotonic()+(240 if sign_in else 35)
     last=None
@@ -3632,11 +3651,8 @@ def strava_recent_activity_ids(cdp, *, sign_in=False, target=None):
             if state.get('ids') and '/athlete/training' in url:
                 first=[int(v) for v in state['ids'] if isinstance(v,str) and v.isdecimal() and len(v)>=7][:target]
                 return first if sign_in or len(first)>=target else strava_extend_recent_activity_ids(cdp,first,target=target)
-             
-             
-             
-             
-             
+
+
             parsed=urlparse(url) if isinstance(url,str) else urlparse('')
             on_account_page=(parsed.hostname in ('strava.com','www.strava.com')
                 and parsed.path.rstrip('/')=='/athlete/training'
@@ -3654,9 +3670,8 @@ def strava_recent_activity_ids(cdp, *, sign_in=False, target=None):
                     raise StravaReauthenticationRequired('Strava returned a login page even with the saved browser session. Select Reconnect Strava in Settings')
             else:
                 login_since=None
-             
-             
-             
+
+
             if (sign_in and not returned_to_activities and parsed.hostname in ('strava.com','www.strava.com')
                     and '/athlete/training' not in parsed.path and not strava_signin_page(state)
                     and state.get('ready')=='complete'):
@@ -3667,9 +3682,8 @@ def strava_recent_activity_ids(cdp, *, sign_in=False, target=None):
                     returned_to_activities=True
             else:
                 on_other_strava_since=None
-             
-             
-             
+
+
         except (socket.timeout,TimeoutError):
             pass
         time.sleep(1.5)
@@ -3680,7 +3694,7 @@ def strava_recent_activity_ids(cdp, *, sign_in=False, target=None):
 
 
 def strava_download_gpx(cdp, activity_id, download_dir):
-     
+
     try:
         cdp.call('Browser.setDownloadBehavior',{'behavior':'allow','downloadPath':str(download_dir)})
     except ValueError:
@@ -3691,8 +3705,8 @@ def strava_download_gpx(cdp, activity_id, download_dir):
     existing={p.name for p in download_dir.iterdir()}
     try:
         result=cdp.call('Page.navigate',{'url':'https://www.strava.com/activities/{}/export_gpx'.format(activity_id)})
-         
-         
+
+
         error_text=str(result.get('errorText','')) if isinstance(result,dict) else ''
         if error_text and error_text!='net::ERR_ABORTED':
             raise ValueError('Strava GPX navigation failed: '+error_text[:100])
@@ -3703,8 +3717,8 @@ def strava_download_gpx(cdp, activity_id, download_dir):
     last_auth_probe=time.monotonic()
     while time.monotonic()<deadline:
         if STRAVA_STOP.is_set():raise ValueError('Strava was disconnected during download')
-         
-         
+
+
         if time.monotonic()-last_auth_probe>=3:
             last_auth_probe=time.monotonic()
             try:
@@ -3724,8 +3738,8 @@ def strava_download_gpx(cdp, activity_id, download_dir):
             file.unlink()
             return raw
         time.sleep(.3)
-     
-     
+
+
     try:
         state = cdp.evaluate("JSON.stringify({href:location.href,password:!!document.querySelector('input[type=\"password\"]')})")
         if isinstance(state, str) and strava_signin_page(json.loads(state)):
@@ -3736,7 +3750,7 @@ def strava_download_gpx(cdp, activity_id, download_dir):
 
 
 def strava_save_original(folder_name, activity_id, raw):
-     
+
     folder=Path(folder_name)
     if not folder.is_dir() or folder.is_symlink():raise ValueError('Your chosen activity folder is unavailable')
     target=folder/('{}_Strava.gpx'.format(activity_id))
@@ -3772,7 +3786,7 @@ def strava_connect_job():
         with db_connect() as con:
             con.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES ('strava_browser_connected','1')")
             con.execute("DELETE FROM app_settings WHERE key=?", (STRAVA_RECONNECT_KEY,))
-         
+
         with STRAVA_SCHEDULE_LOCK:STRAVA_LAST_ATTEMPT_MONO=time.monotonic()
         connected_now=True
         with STRAVA_STATUS_LOCK:
@@ -3797,8 +3811,8 @@ def strava_connect_job():
 
 
 def strava_first_sync_after_connect():
-     
-     
+
+
     time.sleep(2)
     if not STRAVA_STOP.is_set() and strava_connected() and provider_auto_sync_enabled('strava'):
         strava_sync_job()
@@ -3812,11 +3826,11 @@ def strava_disconnect():
     with STRAVA_BROWSER_LOCK:
         proc=STRAVA_BROWSER_PROCESS
     if proc is not None:strava_end_browser(proc)
-     
+
     if not STRAVA_SYNC_LOCK.acquire(timeout=15):
         raise ValueError('Stopped Strava syncing. The browser session is still closing; please select Disconnect again to remove its files')
     try:
-         
+
         with db_connect() as con:
             con.execute("DELETE FROM app_settings WHERE key IN ('strava_browser_connected',?)", (STRAVA_RECONNECT_KEY,))
         profile=strava_profile_path()
@@ -3878,7 +3892,7 @@ def strava_sync_job():
                             con.execute('INSERT OR REPLACE INTO app_settings(key,value) VALUES (?,?)',(watch_seen_key(folder_name,target),'{}:{}'.format(stat.st_size,stat.st_mtime_ns)))
                             con.commit()
                     except StravaReauthenticationRequired:
-                         
+
                         raise
                     except Exception as exc:
                         failed+=1
@@ -3968,7 +3982,6 @@ def robust_speed_flags(rows):
             cutoff=max(median*1.6,median+floor,median+3.5*1.4826*mad)
             flagged.update(r[0] for r in rides if r[index] is not None and math.isfinite(r[index]) and r[index]>cutoff)
     return flagged
-
 
 
 SPEED_REVIEW_FIELDS = "name,sport,day,COALESCE(recorded_distance_m,distance_m),moving_seconds,elapsed_seconds,elevation_m,recorded_distance_m,avg_heart_rate,avg_speed,max_speed,bike,moving_source,elevation_source,id"
@@ -4099,9 +4112,14 @@ def insights(params):
             year = str(parsed.year)
             month = day[:7]
             y = years.setdefault(year, [0, 0])
-            m = months.setdefault(month, [0, 0])
+            m = months.setdefault(month, [0, 0, 0])
             y[0] += 1; y[1] += dist or 0
             m[0] += 1; m[1] += dist or 0
+            m[2] += row[4] or 0
+    monthly_speeds = {}
+    for row in valid_speed_rows:
+        if row[2] and row[2][:7] in months and (row[4] or 0) > 0 and row[3] is not None:
+            monthly_speeds.setdefault(row[2][:7], []).append(row[3] / row[4] * 3.6)
     sorted_days = sorted(set(dates))
     streak = best = 0
     earlier = None
@@ -4120,7 +4138,7 @@ def insights(params):
     fastest = max((r for r in valid_speed_rows if (r[4] or 0) >= 600 and (r[3] or 0) >= 1000), key=lambda r:r[3] / r[4], default=None)
     peak_speed = max((r for r in valid_speed_rows if r[10] is not None and math.isfinite(r[10]) and 0 <= r[10] <= 200), key=lambda r:r[10], default=None)
     active_weeks = len({d.isocalendar()[:2] for d in dates})
-    dist_per_week = total_distance / active_weeks if active_weeks else 0
+    dist_per_week = sum(weekday_distance) / active_weeks if active_weeks else 0
     speed_moving = sum(r[4] or 0 for r in valid_speed_rows)
     speed_distance = sum(r[3] or 0 for r in valid_speed_rows)
     avg_speed = speed_distance / speed_moving * 3.6 if speed_moving > 0 and all(r[4] is not None for r in valid_speed_rows) else None
@@ -4189,20 +4207,18 @@ def insights(params):
             "rides":[{"day":r[0],"calories":r[1],"temp_c":r[2],"weather_temp_c":r[4],"wind_mps":r[5],"humidity":r[7],"cadence":r[8],"power":r[9],"max_cadence":r[15],"cycles":r[16],"normalized_power":r[17],"training_stress":r[18],"intensity_factor":r[19]} for r in extra if r[0]][-20000:]} if prefs.get('advanced_data') else None,
         "analytics_limited": len(rows)>20000,
         "analytics": {
-            "monthly_speeds":[{"month":k,"speed_kmh":round(sum(d/t*3.6 for d,t in vs)/len(vs),2),"count":len(vs)}
-                for k,vs in sorted({m:[((r[3] or 0),r[4]) for r in valid_speed_rows if r[2] and r[2][:7]==m and r[4] and r[4]>0 and r[3] is not None] for m in months}.items()) if vs],
+            "monthly_speeds":[{"month":k,"speed_kmh":round(sum(vs)/len(vs),2),"count":len(vs)}
+                for k,vs in sorted(monthly_speeds.items())],
             "speed_history":[{"day":r[2],"speed_kmh":round((r[3] or 0)/r[4]*3.6,2),"id":r[14]} for r in sorted(valid_speed_rows,key=lambda r:(r[2] or '',r[14])) if r[2] and r[4] and r[4]>0 and r[3] is not None][-20000:],
             "speed_vs_duration":[{"day":r[2],"minutes":round(r[4]/60,1),"speed_kmh":round((r[3] or 0)/r[4]*3.6,2),"id":r[14]} for r in valid_speed_rows if r[4] and r[4]>0 and r[3] is not None][-20000:],
             "activity_distances":[{"day":r[2],"distance_km":round((r[3] or 0)/1000,2),"id":r[14]} for r in sorted(rows,key=lambda r:(r[2] or '',r[14])) if r[2]][-20000:],
             "distance_vs_duration":[{"day":r[2],"minutes":round(r[4]/60,1),"distance_km":round((r[3] or 0)/1000,2),"id":r[14]} for r in valid_speed_rows if r[4] and r[4]>0 and r[3] is not None][-20000:],
             "moving_history":[{"day":r[2],"hours":round(r[4]/3600,3),"id":r[14]} for r in sorted(rows,key=lambda r:(r[2] or '',r[14])) if r[2] and r[4] is not None and r[4]>=0][-20000:],
-            "monthly_moving_time":[{"month":k,"hours":round(sum(r[4] or 0 for r in rows if r[2] and r[2][:7]==k)/3600,2)} for k in sorted(months)],
+            "monthly_moving_time":[{"month":k,"hours":round(months[k][2]/3600,2)} for k in sorted(months)],
         },
     }
 
 
- 
- 
 def calendar_overview(params):
     year_text=params.get('year', [''])[0]
     if len(year_text)!=4 or not year_text.isascii() or not year_text.isdecimal():
@@ -4267,10 +4283,14 @@ def filter_query(params, bounds=False):
         values.append(bike)
     after = params.get("from", [""])[0]
     before = params.get("to", [""])[0]
-    if after and parse_date(after) == after:
+    if (after and parse_date(after) != after) or (before and parse_date(before) != before):
+        raise ValueError("Invalid date filter")
+    if after and before and after > before:
+        raise ValueError("Start date must come before or on the end date")
+    if after:
         clauses.append("day>=?")
         values.append(after)
-    if before and parse_date(before) == before:
+    if before:
         clauses.append("day<=?")
         values.append(before)
     year = params.get("year", [""])[0].strip()
@@ -4425,7 +4445,6 @@ def activity_preview(params):
             "bounds":[row[14],row[15],row[16],row[17]],"points":points}
 
 
-
 def cached_projected_track_with_chunks(activity_id, compressed, epoch, con=None, save_projection=True):
     global TRACK_CACHE_BYTES
     cache_key=(epoch,activity_id)
@@ -4499,7 +4518,6 @@ def cached_projected_track_with_chunks(activity_id, compressed, epoch, con=None,
     return value
 
 
-
 def clear_render_caches(include_tracks=False):
     global TRACK_CACHE_BYTES, VIEW_CACHE_BYTES
     with STATE_LOCK:
@@ -4534,21 +4552,6 @@ def _clip_segment(x0, y0, x1, y1, xmin, ymin, xmax, ymax):
             if start > end:
                 return None
     return x0 + dx * start, y0 + dy * start, x0 + dx * end, y0 + dy * end
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def heatmap_view_fingerprint(con):
@@ -4818,9 +4821,6 @@ def create_view(params,cancelled=lambda:False):
     return encoded
 
 
-
- 
- 
 def place_lens(params):
     try:
         lat=float(params.get('lat',[''])[0]);lon=float(params.get('lon',[''])[0]);radius=float(params.get('radius_m',['250'])[0])
@@ -4829,7 +4829,7 @@ def place_lens(params):
     if not (math.isfinite(lat) and math.isfinite(lon) and math.isfinite(radius)) or not (-85<=lat<=85 and -180<=lon<=180 and 75<=radius<=1000):
         raise ValueError('Place search requires valid coordinates and a 75–1000 m radius')
     where,args=filter_query(params)
-     
+
     lat_step=radius/110574.0
     lon_step=radius/max(1000.0,111320.0*math.cos(math.radians(lat)))
     south,north=lat-lat_step,lat+lat_step
@@ -4874,8 +4874,8 @@ def place_lens(params):
                             'distance_m':distance,'nearest_m':round(math.sqrt(nearest2))})
         if budget_exceeded:break
     dated=[a['day'] for a in matches if a['day']]
-     
-     
+
+
     month_counts=Counter(day[:7] for day in dated
                          if isinstance(day,str) and re.match(r'^\d{4}-(?:0[1-9]|1[0-2])(?:-|$)',day))
     limited=(candidate_total>len(rows) or budget_exceeded)
@@ -4919,7 +4919,6 @@ def compare_options(params):
         rows=con.execute('SELECT id,name,day,COALESCE(recorded_distance_m,distance_m),sport FROM activities'+where+' ORDER BY '+order+' LIMIT 80 OFFSET ?',args+[offset]).fetchall()
     return {'rows':[{'id':r[0],'name':r[1],'day':r[2],'distance_m':r[3],'sport':r[4]} for r in rows],
             'total':total,'has_more':offset+len(rows)<total}
-
 
 
 def duplicate_library_scan():
@@ -5036,7 +5035,7 @@ def duplicate_library_action(action):
                 apply_global_source_preferences(con,keep)
                 con.execute('DELETE FROM activities WHERE id=?',(remove,))
                 archive_id=cur.lastrowid
-            clear_render_caches()
+            clear_render_caches(include_tracks=True)
             return {'ok':True,'archived_id':archive_id,'remaining':keep}
         if set(action)!={'action','archive_id'} or type(action['archive_id'])!=int or action['archive_id']<=0:
             raise ValueError('Invalid restoration request')
@@ -5087,7 +5086,6 @@ def yearly_review(params):
     from collections import Counter
     bikes=Counter(r[6] for r in rows if r[6]);months=Counter(r[2][:7] for r in rows if r[2]);best=max(rows,key=lambda r:r[3] or 0)
     return {'year':int(year),'activities':len(rows),'distance_m':sum(r[3] or 0 for r in rows),'moving_seconds':sum(r[4] or 0 for r in rows),'elevation_m':sum(r[5] or 0 for r in rows),'active_days':len({r[2] for r in rows if r[2]}),'longest':{'id':best[0],'name':best[1],'day':best[2],'distance_m':best[3]},'top_bike':bikes.most_common(1)[0][0] if bikes else None,'top_month':months.most_common(1)[0][0] if months else None,'months':[{'month':m,'rides':n} for m,n in sorted(months.items())]}
-
 
 
 def library_work_file(prefix, suffix):
@@ -5205,6 +5203,7 @@ def restore_library_backup(path):
                     source.backup(target, pages=256, sleep=0.05)
                     target.commit()
                 init_db()
+                with WATCH_LOCK:WATCH_SEEN.clear()
                 clear_render_caches(include_tracks=True)
             except Exception as problem:
                 try:
@@ -5380,7 +5379,6 @@ dialog h2{font-weight:600}
 .tools button:focus-visible{outline-offset:3px}
 @media(max-width:750px){header .header-actions button{font-size:15px}header .brand small{font-size:14px}}
 @media(max-width:540px){.maptop span{font-size:14px}#statsDialog .chart-row>span,#statsDialog .chart-row>strong{font-size:14px}}
-
 
 
 [hidden]{display:none!important}
@@ -5789,8 +5787,6 @@ header .header-actions{gap:6px}
 #statsDialog .insights-filter-drawer summary>.lh-help-trigger{margin-left:2px;order:2}
 
 
-
-
 button.lh-help-trigger,#statsDialog button.lh-help-trigger,#settingsDialog button.lh-help-trigger,#map button.lh-help-trigger{
  box-sizing:border-box!important;inline-size:18px!important;block-size:18px!important;min-inline-size:18px!important;min-block-size:18px!important;
  max-inline-size:18px!important;max-block-size:18px!important;flex:0 0 18px!important;
@@ -6028,19 +6024,6 @@ button.lh-help-trigger,#statsDialog button.lh-help-trigger,#settingsDialog butto
 #heatVisitTooltip span{display:block;font-size:11px;color:#E5EBE4;margin-top:4px}
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 @media(max-width:1070px){}
 @media(max-width:560px){}
 @media(max-width:650px){.v120-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.v120-compare-stage{height:240px}.v120-compare-pickers>*{flex:1 1 100%}}
@@ -6189,7 +6172,7 @@ button.lh-help-trigger,#statsDialog button.lh-help-trigger,#settingsDialog butto
 .v122-repair-candidates label{display:flex;align-items:flex-start;gap:9px;padding:12px;border-radius:10px;border:1px solid #174C75;background:#092B49;font-size:12px;line-height:1.55}
 @media(max-width:640px){.v122-edit-fields{grid-template-columns:1fr}.v122-review-dialog{padding:14px}#routeRepairCanvas{height:180px}}
 
- 
+
 #settingsDialog{width:min(1040px,96vw);max-width:1040px;height:min(780px,calc(100dvh - 40px));max-height:calc(100dvh - 40px);padding:0;overflow:hidden;scrollbar-gutter:auto}
 #settingsDialog[open]{display:flex;flex-direction:column}
 #settingsDialog>.dialog-head{position:relative;top:auto;flex:none;padding:19px 26px;min-height:85px}
@@ -6247,12 +6230,12 @@ button.lh-help-trigger,#statsDialog button.lh-help-trigger,#settingsDialog butto
  #settingsDialog #saveSettings{min-width:118px}
 }
 
- 
+
 .garmin-home-progress{display:grid;gap:5px;margin-top:10px;padding:11px 12px;border:1px solid #174C75;border-radius:10px;background:#092B49;color:#E5EBE4;font-size:12px;line-height:1.45}
 .garmin-home-progress[hidden],#importStatus[hidden]{display:none!important}
 .garmin-home-progress strong{font-size:12px;color:#E5EBE4}
 .garmin-home-progress small{font-size:11px;color:#E5EBE4}
- 
+
 body[data-activity-focus="foot"] .bike-panel,
 body[data-activity-focus="foot"] .cycling-only,
 body[data-activity-focus="foot"] .stats-bike-card,
@@ -6263,7 +6246,7 @@ body[data-activity-focus="foot"] #settingsPanel-insights #openSpeedReview{displa
 .activity-focus-panel select{width:100%}
 #activityFocusNote{margin:9px 0 0;font-size:13px;line-height:1.5}
 
- 
+
 #ridePreviewDialog #ridePreviewMap{cursor:grab;touch-action:none;user-select:none;outline-offset:3px}
 #ridePreviewDialog #ridePreviewMap.lh-map-dragging{cursor:grabbing}
 #ridePreviewDialog #ridePreviewMap:focus-visible{outline:3px solid #E5EBE4}
@@ -6309,7 +6292,7 @@ body[data-activity-focus="foot"] #settingsPanel-insights #openSpeedReview{displa
 @media(max-width:960px){#ridePreviewDialog .lh-metric-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:630px){#ridePreviewDialog .dialog-head{align-items:flex-start}#ridePreviewDialog .lh-preview-head-actions{width:100%;justify-content:space-between}#ridePreviewDialog .lh-metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}#ridePreviewDialog .lh-preview-map-hint{bottom:36px;font-size:10px} .lh-source-dialog{width:100vw;max-width:100vw;max-height:100dvh;padding:15px}}
 
- 
+
 :root{--atlas-bg:#082C4B;--atlas-surface:#151a28;--atlas-raised:#1d2334;--atlas-line:#343a50;--atlas-text:#E5EBE4;--atlas-muted:#aeb8cc;--atlas-purple:#E5EBE4;--atlas-orange:#ffb77e;--atlas-radius:16px}
 body{color:var(--atlas-text)!important;background:var(--atlas-bg)!important;font-family:Inter,ui-sans-serif,system-ui,-apple-system,'Segoe UI',sans-serif!important;letter-spacing:-.006em}
 button,select,input{font-family:inherit;transition:border-color .16s,background-color .16s,box-shadow .16s}
@@ -6371,7 +6354,7 @@ dialog .metric,.lh-metric-bucket{background:#242837!important;border-color:#4245
 @media(max-width:1000px){header .brand-credit{display:none}header .header-actions button{padding:8px 10px!important}.lh-source-policy-grid{grid-template-columns:1fr}}
 @media(max-width:740px){header{min-height:67px;padding:9px 12px!important}header .brand-text>small{display:none}header h1{font-size:16px!important}#headerSources{display:none}main#map{border-width:4px!important;margin:5px!important;border-radius:14px!important}.lh-quicknav{grid-template-columns:repeat(4,minmax(0,1fr))}.lh-quicknav button{justify-content:center;flex-direction:column;gap:0;padding:7px!important;font-size:10px!important}.lh-source-dialog{padding:14px!important}.lh-source-policy-row{grid-template-columns:1fr;gap:6px}.lh-source-policy-footer{bottom:-14px;align-items:stretch;flex-direction:column}.lh-source-dialog .dialog-head{top:-14px}.lh-source-policy-tools{justify-content:flex-start}}
 @media(prefers-reduced-motion:reduce){button,select,input{transition:none!important}}
- 
+
 :root{--terrain-ink:#0b252c;--terrain-navy:#102f36;--terrain-paper:#f2f4f0;--terrain-card:#fffefa;--terrain-line:#dbe2de;--terrain-body:#19353d;--terrain-muted:#657d80;--terrain-mint:#72e3c4;--terrain-teal:#168b7d;--terrain-gold:#ffbf7d;--terrain-shadow:0 15px 36px #15363b0c}
 body{background:#e9eeeb!important;color:var(--terrain-body)!important;font-family:Inter,ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif!important}
 header{height:76px!important;min-height:76px!important;padding:11px 26px!important;background:#0c252d!important;border-bottom:1px solid #2c5359!important;box-shadow:none!important;color:#e9f5f1!important}
@@ -6436,7 +6419,7 @@ main#map .tools button:hover{background:#27605e!important}
 main#map .legend{bottom:98px!important;left:20px!important;background:#102f37e8!important;border:1px solid #4a7979!important;box-shadow:0 12px 25px #061b2275!important;border-radius:12px!important;color:#d6efeb!important;font-size:10px!important;padding:11px 13px!important}
 main#map .legend select{color:#e7fcf2!important;background:#21464b!important;border:1px solid #517978!important}
 main#map .legend #legendLabel{color:#a9c9c5!important}main#map #attribution{color:#a8c8c5!important}
- 
+
 #statsDialog,#ridePreviewDialog,#sourceReviewDialog,#settingsDialog{background:#0e242d!important;color:#ecf8f3!important;border:1px solid #3c6162!important;border-radius:17px!important;box-shadow:0 26px 75px #041419a8!important}
 #statsDialog .insights-topbar,#ridePreviewDialog>.dialog-head,#settingsDialog>.dialog-head,#sourceReviewDialog>.dialog-head{background:#13343b!important;border-color:#3d6767!important;box-shadow:none!important}
 #statsDialog .insights-topbar::after,#ridePreviewDialog>.dialog-head::after,#settingsDialog>.dialog-head::after{background:none!important;display:none!important}
@@ -6455,12 +6438,12 @@ main#map .legend #legendLabel{color:#a9c9c5!important}main#map #attribution{colo
 #sourceReviewDialog .lh-source-policy-field small{color:#a1c2be!important}.lh-source-policy-row{border-color:#41676a!important}
 #statsDialog .metric,#statsDialog #metricGrid .metric{background:#14363e!important;border-color:#396767!important;--lh-accent:#9deace;--lh-wash:#67cfa820;box-shadow:none!important}
 #statsDialog #metricGrid .metric:nth-child(2n){--lh-accent:#f2b873;--lh-wash:#e7b36a18}
- 
+
 @media(max-width:1190px){.workspace{grid-template-columns:72px 282px minmax(0,1fr)}.workspace>aside{width:282px!important}.terrain-rail{padding:17px 5px}.terrain-map-instruction{display:none}}
 @media(max-width:880px){body{overflow:auto!important}header{height:auto!important;min-height:76px!important;flex-wrap:wrap!important;gap:9px!important;padding:10px 14px!important}header .header-actions{width:100%;justify-content:flex-start!important}.workspace{height:auto!important;grid-template-columns:74px minmax(0,1fr)!important;grid-template-rows:auto auto!important}.terrain-rail{grid-column:1;grid-row:1;align-self:stretch;min-height:0}.workspace>aside{grid-column:2;grid-row:1;width:100%!important;height:auto!important;max-height:460px!important;overflow:auto!important;border-right:0!important}.workspace>main#map{grid-column:1 / -1;grid-row:2;height:72vh!important;min-height:480px!important;margin:9px!important}.terrain-rail .lh-quicknav{gap:5px!important;margin-top:10px!important}.terrain-rail .lh-quicknav button{min-height:60px!important}.terrain-rail-foot{display:none}}
 @media(max-width:550px){header h1{font-size:17px!important}header .brand-credit{display:none!important}header .brand-text>small{font-size:9px!important;letter-spacing:.08em!important}header .header-actions button{padding:7px 10px!important;font-size:11px!important;min-height:34px}.workspace{grid-template-columns:62px minmax(0,1fr)!important}.terrain-rail{padding:12px 3px}.terrain-rail-intro{font-size:8px}.terrain-rail-cross{width:32px;height:32px}.terrain-rail .lh-quicknav button{font-size:9px!important;min-height:57px!important;padding:5px 1px!important}.terrain-rail .lh-quicknav button svg{width:20px;height:20px}.workspace>aside{padding:0 9px 14px!important;max-height:420px!important}.lh-workspace-title{padding:18px 6px 12px!important}.lh-workspace-title h2{font-size:24px!important}.terrain-sidebar-caption{display:none}aside>section{margin:9px 0 0!important;padding:12px!important}main#map .terrain-map-topline{top:14px;left:13px;right:62px}.terrain-stage-title strong{font-size:19px}.terrain-stage-kicker{font-size:8px}.terrain-map-instruction{display:none}main#map .maptop{top:88px!important;left:12px!important;max-width:calc(100% - 76px)!important;padding:8px 11px!important}main#map .tools{top:14px!important;right:12px!important}.terrain-map-footer{left:10px;bottom:11px;gap:7px;padding:8px;max-width:calc(100% - 20px)}.terrain-mini-stat{min-width:65px}.terrain-mini-stat span{font-size:7px}.terrain-mini-stat strong{font-size:17px}.terrain-map-footer button{padding:7px!important;font-size:9px!important}.terrain-map-footer button span{display:none}main#map .legend{left:10px!important;bottom:82px!important;max-width:220px!important;padding:8px!important;font-size:9px!important}}
 @media(prefers-reduced-motion:reduce){.terrain-rail button,button{transition:none!important}}
- 
+
 .workspace>aside .muted,.workspace>aside .status,.workspace>aside .foot,.workspace>aside p:not(.terrain-sidebar-caption),.workspace>aside #tileNotice{color:#557076!important}
 .workspace>aside .lh-workspace-title p{color:#637c7e!important}
 #sourceReviewDialog .lh-source-policy-hero{background:linear-gradient(120deg,#1b4547,#15383d 74%)!important;border:1px solid #39776f!important}
@@ -6489,7 +6472,7 @@ main#map .legend #legendLabel{color:#a9c9c5!important}main#map #attribution{colo
 #settingsDialog .speed-threshold-suffix{background:#1c4449!important;border-color:#4c7772!important;color:#d7f6e9!important}
 #settingsDialog .settings-nav-caption{color:#8cb8ae!important}
 #settingsDialog .settings-category[aria-selected=true] small{color:#b9ecd9!important}
- 
+
 @media(max-width:880px){
  .workspace{display:flex!important;flex-direction:column!important;min-height:0!important;height:auto!important}
  .terrain-rail{order:0;display:flex!important;flex-direction:row!important;width:100%!important;min-height:70px!important;height:70px!important;flex:none!important;padding:5px 13px!important}
@@ -6500,8 +6483,6 @@ main#map .legend #legendLabel{color:#a9c9c5!important}main#map #attribution{colo
  .workspace>main#map{order:1;grid-row:auto;grid-column:auto;width:calc(100% - 18px)!important;height:62vh!important;min-height:400px!important;margin:9px!important;flex:none!important}
  .workspace>aside{order:2;grid-row:auto;grid-column:auto;width:100%!important;height:auto!important;max-height:none!important;overflow:visible!important;padding:0 12px 25px!important;border-top:1px solid #d7e2dc!important}
 }
-
- 
 
 
 :root{
@@ -6519,7 +6500,7 @@ html{background:var(--trail-paper)!important}
 body{background:var(--trail-paper)!important;color:var(--trail-ink)!important}
 button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-visible{outline:3px solid var(--trail-yellow)!important;outline-offset:2px!important}
 a{color:var(--trail-navy)}
- 
+
 header{background:var(--trail-navy)!important;border-bottom:2px solid #1B507D!important;color:#FFFCF2!important}
 header .logo{filter:drop-shadow(0 0 8px rgba(244,211,94,.2))!important}
 header h1{color:#FFFCF2!important}
@@ -6532,7 +6513,7 @@ header .header-actions .stats-header{background:var(--trail-yellow)!important;bo
 header .header-actions .stats-header:hover{background:#FFDF76!important;border-color:#FFDF76!important;color:var(--trail-ink)!important}
 #headerSources{background:#204F78!important;border-color:#70869A!important}
 #headerSources:before{color:var(--trail-yellow)!important}
- 
+
 .workspace{background:var(--trail-paper)!important}
 .terrain-rail{background:var(--trail-navy)!important;border-color:#3F6685!important}
 .terrain-rail-intro{color:#E8DEBA!important}
@@ -6544,7 +6525,7 @@ header .header-actions .stats-header:hover{background:#FFDF76!important;border-c
 .terrain-rail .lh-quicknav .lh-quicknav-active span{color:var(--trail-navy)!important;font-weight:800!important}
 .terrain-rail-foot{color:#CBD9DC!important}
 .terrain-live-dot{background:var(--trail-yellow)!important;box-shadow:0 0 0 3px #F4D35E2E!important}
- 
+
 .workspace>aside{background:var(--trail-cream)!important;border-right:1px solid #DED29D!important;color:var(--trail-ink)!important;scrollbar-color:#D6C77C transparent}
 .lh-workspace-title{border-bottom-color:#D5C98E!important}
 .lh-eyebrow{color:var(--trail-navy)!important}
@@ -6571,7 +6552,7 @@ aside .bike-panel,aside .activity-focus-panel{background:var(--trail-ivory)!impo
 aside .lh-help-trigger{color:var(--trail-navy)!important;background:#FFF5D0!important;border-color:#E5CF75!important}
 aside a{color:#0D3B66!important}
 aside input[type=range]{accent-color:#D1AB38!important}
- 
+
 main#map{background:radial-gradient(ellipse at 57% 42%,#143E62 0%,#0D2944 55%,#06192D 100%)!important;border-color:#1A466D!important;box-shadow:0 25px 38px #0D3B6631!important}
 main#map:before{background-image:linear-gradient(#F4D35E0B 1px,transparent 1px),linear-gradient(90deg,#F4D35E0B 1px,transparent 1px)!important}
 .terrain-stage-kicker{color:#F7DE80!important}
@@ -6593,7 +6574,7 @@ main#map .empty .panel{background:#0B3353F0!important;border-color:#6081A0!impor
 .terrain-stat-divider{background:#6D8599!important}
 .terrain-map-footer button{background:var(--trail-yellow)!important;border-color:var(--trail-yellow)!important;color:var(--trail-navy)!important;font-weight:800!important}
 .terrain-map-footer button:hover{background:#FFE078!important;border-color:#FFE078!important;color:var(--trail-navy)!important}
- 
+
 #sourceReviewDialog{background:#F9F3DA!important;color:var(--trail-ink)!important;border:1px solid #D8CC9F!important}
 #sourceReviewDialog .dialog-head{background:var(--trail-navy)!important;border-bottom:2px solid var(--trail-yellow)!important;color:#FFF8E7!important}
 #sourceReviewDialog .dialog-head h2{color:#FFF9E8!important}
@@ -6615,7 +6596,7 @@ main#map .empty .panel{background:#0B3353F0!important;border-color:#6081A0!impor
 #sourceReviewDialog button.primary{background:var(--trail-yellow)!important;border-color:#D9B944!important;color:var(--trail-navy)!important;font-weight:800!important}
 #sourceReviewDialog .lh-source-policy-footer{background:#F8F0D5!important;border-top:1px solid #D9C998!important;color:var(--trail-ink)!important}
 #sourceReviewDialog #sourceReviewStatus{color:#435F76!important}
- 
+
 #settingsDialog,#statsDialog,#ridePreviewDialog,#activityEditDialog{background:#0B3155!important;color:#FAF0CA!important;border:1px solid #527392!important}
 #settingsDialog>.dialog-head,#ridePreviewDialog>.dialog-head,#activityEditDialog>.dialog-head,
 #statsDialog .insights-topbar{background:var(--trail-navy)!important;border-bottom:2px solid var(--trail-yellow)!important;color:#FDF8E6!important}
@@ -6657,7 +6638,7 @@ main#map .empty .panel{background:#0B3353F0!important;border-color:#6081A0!impor
 #ridePreviewDialog .v120-telemetry{background:#0B3155!important;color:#FFF5DE!important;border-color:#516E8B!important}
 #ridePreviewDialog .ride-preview-badge{background:#0B3155!important;color:#FFEDAE!important;border-color:#8A825C!important}
 #ridePreviewDialog input[type=range]{accent-color:#F4D35E!important}
- 
+
 @media(max-width:880px){
  .terrain-rail{background:var(--trail-navy)!important}
  .workspace>aside{border-top-color:#D7CB94!important}
@@ -6665,7 +6646,7 @@ main#map .empty .panel{background:#0B3353F0!important;border-color:#6081A0!impor
 }
 @media(prefers-reduced-motion:reduce){header .header-actions button,aside button,.terrain-rail button{transition:none!important}}
 
- 
+
 #settingsDialog .settings-watch,#settingsDialog .garmin-usb-panel,
 #settingsDialog .settings-subdetails,#settingsDialog .settings-storage,
 #settingsDialog .settings-cloud-panel{background:#123E64!important;border:1px solid #4D7190!important;color:#FFF7E3!important}
@@ -6694,11 +6675,10 @@ main#map .empty .panel{background:#0B3353F0!important;border-color:#6081A0!impor
 #settingsDialog .settings-global-status{color:#E5EEE4!important}
 .workspace>aside .range-value,.workspace>aside output{color:#B88F1D!important}
 
- 
+
 main#map .attribution{background:#092B49E6!important;color:#E9E4CF!important;border:1px solid #4A6C86!important;border-radius:7px!important;font-size:11px!important}
 main#map .attribution a{color:#FAF0CA!important}
 @media(max-width:550px){main#map .attribution{top:177px!important;bottom:auto!important;right:9px!important;padding:3px 5px!important;font-size:9px!important;max-width:158px!important}}
-
 
 
 :root{--lh-surface:#FFFCF2;--lh-navy:#0D3B66;--lh-yellow:#F4D35E;--lh-cream:#FAF0CA;--lh-line:#DCD3AF}
@@ -6707,7 +6687,7 @@ button{background:#16446D;border:1px solid #587894;color:#FFFAE9}
 button:hover{border-color:var(--lh-yellow);background:#225781;color:#fff}
 input[type=range],input[type=checkbox],input[type=radio]{accent-color:var(--lh-yellow)!important}
 button:focus-visible,select:focus-visible,input:focus-visible,[role=button]:focus-visible{outline:3px solid var(--lh-yellow)!important;outline-offset:3px!important}
- 
+
 .terrain-rail{padding-top:20px!important;gap:0!important}
 .terrain-rail .lh-quicknav{margin:6px 0 0!important}
 .terrain-rail-intro,.terrain-rail-foot,.terrain-map-topline,.terrain-map-footer,.terrain-sidebar-caption{display:none!important}
@@ -6722,13 +6702,13 @@ header .brand-credit{display:block!important;background:transparent!important;bo
 header .brand-credit a{color:#F4D35E!important;text-decoration:none!important;border:0!important;border-bottom:1px solid #F4D35E88!important;font-weight:750!important}
 header .brand-credit a:hover{color:#FFF1A8!important;border-bottom-color:#FFF1A8!important}
 #headerSources:before{content:none!important;display:none!important}
- 
+
 main#map .maptop{top:18px!important;left:19px!important;right:auto!important;max-width:min(345px,calc(100% - 105px))!important;min-width:0!important;padding:13px 15px!important;background:#092C4BEF!important;border:1px solid #607C92!important;border-radius:12px!important;box-shadow:0 12px 30px #061b2f61!important;z-index:6!important;pointer-events:none!important}
 main#map .maptop .map-caption-title{font-size:17px!important;line-height:1.2!important;letter-spacing:-.02em!important;color:#FFF8E5!important}
 main#map .maptop #mapDetail{font-size:11px!important;line-height:1.4!important;color:#D0DDE7!important}
 main#map #clearRide{pointer-events:auto!important;background:var(--lh-yellow)!important;border-color:#E4BF3E!important;color:var(--lh-navy)!important}
 main#map .tools{top:18px!important;right:19px!important;z-index:6!important}
- 
+
 main#map .legend{position:absolute!important;bottom:19px!important;left:19px!important;z-index:10!important;pointer-events:auto!important;padding:12px 14px!important;background:#082F51F4!important;border:1px solid #597A96!important;border-radius:12px!important;min-width:222px!important}
 main#map .legend *{pointer-events:auto!important}
 main#map .legend .legend-select{border-top:1px solid #55718C!important;padding-top:11px!important;margin-top:10px!important;cursor:pointer!important;position:relative!important;z-index:11!important}
@@ -6737,7 +6717,7 @@ main#map .legend select{appearance:auto!important;cursor:pointer!important;backg
 main#map .legend select:hover{border-color:var(--lh-yellow)!important}
 main#map .legend select:focus-visible{outline:3px solid var(--lh-yellow)!important}
 main#map .attribution{bottom:11px!important;right:11px!important;top:auto!important;z-index:5!important}
- 
+
 #sourceReviewDialog{padding:26px!important;background:#F9F4E2!important;border:1px solid #D4C9A6!important;border-radius:18px!important;box-shadow:0 26px 90px #061B32A3!important}
 #sourceReviewDialog>.dialog-head{margin:-26px -26px 22px!important;padding:23px 26px 25px!important;top:-26px!important;display:flex!important;align-items:center!important;justify-content:space-between!important;gap:28px!important;background:#0D3B66!important;border-bottom:3px solid #F4D35E!important}
 #sourceReviewDialog>.dialog-head>div{flex:1 1 auto;min-width:0;max-width:710px!important}
@@ -6755,7 +6735,7 @@ main#map .attribution{bottom:11px!important;right:11px!important;top:auto!import
 #sourceReviewDialog .lh-source-policy-row select{background:#FFFDF4!important;border:1px solid #BDBB9F!important;color:#0D3B66!important}
 #sourceReviewDialog .lh-source-policy-row select:focus-visible{outline:2px solid #DAAC1D!important}
 #sourceReviewDialog .lh-source-policy-footer{background:#F9F2D9!important;border-color:#D9CC9F!important}
- 
+
 dialog:not(#sourceReviewDialog){background:#0B3155!important;color:#FFF7DE!important;border-color:#557793!important}
 dialog:not(#sourceReviewDialog) .dialog-head{border-color:#557793!important}
 #statsDialog .insights-topbar::after,#settingsDialog>.dialog-head::after,#ridePreviewDialog .ride-preview-detail::before{background:linear-gradient(90deg,#F4D35E,#FFCE7C,transparent)!important}
@@ -6779,7 +6759,7 @@ dialog:not(#sourceReviewDialog) .dialog-head{border-color:#557793!important}
 #busy,#heatVisitTooltip{background:#0B3155!important;color:#FAF0CA!important;border:1px solid #587794!important}
 .empty .panel{background:#0B3155ED!important;border-color:#647F94!important;color:#FFF7DE!important;box-shadow:0 15px 40px #061C32A8!important}
 .empty .panel strong{color:#FFF7DE!important}.empty .panel span{color:#C8D9E3!important}
- 
+
 #statsDialog button:focus-visible,#statsDialog .ride-list-item:focus-visible,#ridePreviewDialog button:focus-visible{outline:3px solid #F4D35E!important;outline-offset:2px!important}
 #settingsDialog .settings-category[aria-selected=true] small{color:#0D3B66!important}
 @media(max-width:880px){
@@ -6801,7 +6781,6 @@ dialog:not(#sourceReviewDialog) .dialog-head{border-color:#557793!important}
 }
 
 
- 
 #settingsDialog .palette-ends,#settingsDialog .settings-save-state,#statsDialog .insights-nav-privacy{color:#D4E1E8!important}
 #statsDialog .insights-nav-privacy svg{color:#F4D35E!important}
 #statsDialog .chart-row>span,#statsDialog .chart-row>strong,#statsDialog .weekday-row span{color:#D6E3E9!important}
@@ -6845,7 +6824,7 @@ header .brand-credit a {color:#F4D35E!important;font-weight:750!important;border
  header .brand-credit{display:block!important;font-size:11.5px!important;line-height:1.25!important}
 }
 
- 
+
 :root{--tr-navy:#0D3B66;--tr-blue:#174C75;--tr-deep:#082C4B;--tr-yellow:#F4D35E;--tr-cream:#FAF0CA;--tr-paper:#FFFDF7;--tr-ink:#123A5C;--tr-muted:#5C7387;--tr-border:#C8D7D6}
 #map{isolation:isolate}
 #map .lh-time-lens{position:absolute;bottom:15px;left:225px;right:16px;z-index:25;background:#FAF0CAf5;border:1px solid #F4D35E;box-shadow:0 14px 35px #082C4B65;border-radius:15px;padding:9px 12px;color:#0D3B66;max-width:840px;margin:0 auto}
@@ -6892,7 +6871,7 @@ header .brand-credit a {color:#F4D35E!important;font-weight:750!important;border
 #lhCommandResults{display:grid;gap:6px;margin-top:11px;max-height:45vh;overflow:auto}
 #lhCommandResults button{width:100%;min-height:43px;text-align:left;color:#0D3B66;background:#FAF0CA;border:1px solid #DCD9C4}
 #lhCommandResults button:hover,#lhCommandResults button:focus-visible{background:#F4D35E;border-color:#0D3B66}
- 
+
 #statsDialog{background:#FAF0CA!important;color:#0D3B66!important;border-color:#0D3B66!important}
 #statsDialog .insights-shell,#statsDialog .insights-main,#statsDialog .insights-panel,#statsDialog .insights-content,#statsDialog .insights-body{background:#FAF0CA!important;color:#0D3B66!important}
 #statsDialog .insights-topbar{background:#0D3B66!important;color:#FAF0CA!important;border-bottom:2px solid #F4D35E!important}
@@ -6932,11 +6911,11 @@ header .brand-credit a {color:#F4D35E!important;font-weight:750!important;border
 #settingsDialog .settings-tabs button[aria-selected=true],#settingsDialog .settings-nav button[aria-selected=true]{background:#F4D35E!important;color:#0D3B66!important}
 #settingsDialog .settings-save-state{color:#FAF0CA!important}
 #settingsDialog .local-storage code{color:#0D3B66!important;background:#FFFDF7!important;border-color:#D5DCCF!important}
- 
+
 .bike-panel,.bike-panel #bikeLayerControls,.bike-panel .bike-tint-control{background:#FFFDF7!important;color:#0D3B66!important;border-color:#D4DBC9!important}
 .bike-panel .bike-tint-control label,.bike-panel .bike-tint-control output,.bike-panel .bike-layer-note{color:#0D3B66!important}
 .bike-panel .bike-tint-control input[type=color]{background:#FAF0CA!important;border:1px solid #0D3B66!important}
- 
+
 header .header-actions button,#statsTop{background:#174C75!important;color:#FAF0CA!important;border-color:#507995!important;box-shadow:none!important}
 header .header-actions button.primary,header #statsTop{background:#F4D35E!important;color:#0D3B66!important;border-color:#E2BF4C!important}
 header .header-actions button:hover{border-color:#F4D35E!important;filter:brightness(1.04)}
@@ -6945,7 +6924,7 @@ header .header-actions button:hover{border-color:#F4D35E!important;filter:bright
 @media(max-width:680px){#map .lh-time-lens{left:8px;right:8px;bottom:80px;padding:8px}#map .lh-time-body{flex-wrap:wrap}#map .lh-place-inspector{right:8px;left:8px;top:70px;width:auto;max-height:50vh}}
 @media(prefers-reduced-motion:reduce){#map .lh-place-inspector,#map .lh-time-lens{animation:none!important;transition:none!important}}
 
- 
+
 #statsDialog[open]{border:1px solid #557793!important;background:#0D3B66!important}
 #statsDialog .insights-main,#statsDialog .insights-main .insights-panel{background:#FAF0CA!important;color:#0D3B66!important}
 #statsDialog .insights-main h2,#statsDialog .insights-main h3,#statsDialog .insights-main h4,
@@ -6988,7 +6967,7 @@ header .header-actions button:hover{border-color:#F4D35E!important;filter:bright
 #map .lh-time-lens.collapsed .lh-time-body,#map .lh-time-lens.collapsed .lh-time-status,#map .lh-time-lens.collapsed .lh-time-top>strong,#map .lh-time-lens.collapsed .lh-time-top>span{display:none!important}
 #map .lh-time-lens.collapsed .lh-time-top{display:block!important}
 #map .lh-time-lens.collapsed #timeLensCollapse{margin:0!important;background:#F4D35E!important;color:#0D3B66!important;border-color:#C4A73B!important;border-radius:999px!important;padding:7px 14px!important;font-size:12px!important;font-weight:800!important}
- 
+
 #statsDialog [aria-selected="true"],#statsDialog [aria-pressed="true"],#settingsDialog [aria-selected="true"],
 #statsDialog button.primary,#settingsDialog button.primary{color:#0D3B66!important}
 #statsDialog [aria-selected="true"] *,#statsDialog [aria-pressed="true"] *,#settingsDialog [aria-selected="true"] *,
@@ -7026,8 +7005,6 @@ header .header-actions button:hover{border-color:#F4D35E!important;filter:bright
 #map .lh-place-years>strong{color:#0D3B66;flex-basis:100%;font-size:12px}
 #map .lh-place-years button{background:#FAF0CA!important;border:1px solid #B7C9C9!important;color:#0D3B66!important;padding:5px 10px!important;min-height:30px;font-size:11px}
 @media(max-width:1250px){#map .lh-time-lens{left:15px;right:15px;bottom:75px}}
-
-
 
 
 #map .lh-time-lens:not(.collapsed){
@@ -7075,7 +7052,6 @@ header .header-actions button:hover{border-color:#F4D35E!important;filter:bright
 @media(max-width:1080px){#map .lh-time-lens:not(.collapsed) .lh-time-top{overflow-x:auto;scrollbar-width:thin}}
 
 
-
 #map .lh-place-calendar{margin:10px 0 11px;padding:10px;background:#FAF0CA;border:1px solid #D7CBA6;border-radius:11px;color:#0D3B66}
 #map .lh-place-calendar-head{display:flex;align-items:center;justify-content:space-between;gap:9px;margin-bottom:8px}
 #map .lh-place-calendar-head strong{font-size:12px;color:#0D3B66}
@@ -7094,7 +7070,7 @@ header .header-actions button:hover{border-color:#F4D35E!important;filter:bright
 #map .lh-place-route .lh-place-focus:focus-visible{outline:2px solid #0D3B66;outline-offset:2px}
 #map .lh-place-route .lh-place-activity:focus-visible{outline:2px solid #0D3B66;outline-offset:-2px}
 
- 
+
 #elevationDialog{width:min(1180px,94vw);max-width:94vw;max-height:94vh;padding:0;overflow:hidden;border:1px solid #829AA9;border-radius:16px;background:#FAF0CA;color:#0D3B66;box-shadow:0 25px 85px #071D35aa}
 #elevationDialog::backdrop{background:#061627c9;backdrop-filter:blur(4px)}
 #elevationDialog .elev-shell{display:flex;flex-direction:column;max-height:94vh;overflow:auto}
@@ -7126,7 +7102,7 @@ header .header-actions button:hover{border-color:#F4D35E!important;filter:bright
 #elevationStatus{min-height:18px;font-size:12px;color:#0D3B66}
 @media(max-width:700px){#elevationDialog .elev-controls{grid-template-columns:repeat(2,minmax(0,1fr))}#elevationDialog .elev-details{grid-template-columns:repeat(2,minmax(0,1fr))}#elevationDialog .elev-foot{display:block}#elevationCanvas{height:310px}}
 
- 
+
 dialog#elevationDialog{background:#FAF0CA!important;color:#0D3B66!important;border-color:#829AA9!important;border-radius:16px!important;box-shadow:0 25px 85px #071D35aa!important}
 #elevationDialog .elev-head{background:#0D3B66!important;color:#FAF0CA!important}
 #elevationDialog .elev-head h2{color:#FAF0CA!important}
@@ -7137,7 +7113,6 @@ dialog#elevationDialog{background:#FAF0CA!important;color:#0D3B66!important;bord
 #elevationDialog .elev-details span{color:#35546B!important}
 #elevationDialog .elev-grade-legend i{filter:none!important}
 #elevationDialog #elevationExport{background:#0D3B66!important;color:#FAF0CA!important;border-color:#0D3B66!important}
-
 
 
 #statsDialog #metricGrid .metric,#statsDialog #metricGrid .lh-help-cardwrap .metric{background:#FFFDF7!important;border:1px solid #B6C7CE!important;color:#0D3B66!important;box-shadow:inset 0 3px #E4B83C,0 2px 6px #0D3B6612!important}
@@ -7179,12 +7154,12 @@ dialog#elevationDialog{background:#FAF0CA!important;color:#0D3B66!important;bord
 #elevationCanvas:focus-visible{outline:3px solid #F4D35E;outline-offset:-5px}
 #elevationDialog .elev-position input{width:100%}
 @media(prefers-reduced-motion:reduce){#elevationDialog .elev-playbar{scroll-behavior:auto}}
- 
+
 .terrain-rail #lhNavMap:before,.terrain-rail #lhNavMap:after{content:none!important;display:none!important}
 .terrain-rail .lh-quicknav button.lh-quicknav-active{outline:0;box-shadow:none!important;border-color:transparent!important}
 .terrain-rail .lh-quicknav button:focus-visible{outline:2px solid #FAF0CA!important;outline-offset:2px!important}
 .terrain-rail .lh-quicknav button:focus:not(:focus-visible){outline:none!important}
- 
+
 #statsDialog .lh-record-hover{position:fixed;z-index:40;width:292px;max-width:calc(100vw - 24px);padding:11px;border:1px solid #CEB95E!important;border-radius:13px;background:#FFFDF7!important;box-shadow:0 15px 36px #071D3580;color:#0D3B66!important;pointer-events:none;text-align:left}
 #statsDialog .lh-record-hover[hidden]{display:none!important}
 #statsDialog .lh-record-hover strong{display:block;font-size:14px;color:#0D3B66!important;line-height:1.35;overflow-wrap:anywhere}
@@ -7220,7 +7195,7 @@ dialog#elevationDialog{background:#FAF0CA!important;color:#0D3B66!important;bord
 #sourceReviewDialog.lh-integrated-view .dialog-head button{background:#0D3B66!important;color:#FAF0CA!important}
 @media(max-width:1100px){#statsDialog.lh-integrated-view .insights-layout{grid-template-columns:230px minmax(0,1fr)!important}#sourceReviewDialog.lh-integrated-view{grid-template-columns:230px minmax(0,1fr)}}
 @media(max-width:880px){#statsDialog.lh-integrated-view,#sourceReviewDialog.lh-integrated-view{top:100px!important;left:0!important;inset:100px 0 0 0!important;width:100vw!important;height:calc(100dvh - 100px)!important}#statsDialog.lh-integrated-view .insights-layout{grid-template-columns:175px minmax(0,1fr)!important}#sourceReviewDialog.lh-integrated-view{grid-template-columns:180px minmax(0,1fr)}}
- 
+
 #ridePreviewDialog{background:#FAF0CA!important;color:#0D3B66!important;border:1px solid #A2B6BF!important;box-shadow:0 25px 75px #061D31bb!important}
 #ridePreviewDialog>.dialog-head{background:#0D3B66!important;color:#FAF0CA!important;border-bottom:2px solid #F4D35E!important;border-radius:10px 10px 0 0;padding:19px 22px!important;margin:-2px -2px 14px!important}
 #ridePreviewDialog>.dialog-head h2{color:#FAF0CA!important}
@@ -7239,7 +7214,6 @@ dialog#elevationDialog{background:#FAF0CA!important;color:#0D3B66!important;bord
 #ridePreviewDialog #ridePreviewStatus{color:#31536A!important}
 
 
-
 .lh-mini-map{position:relative;width:100%;height:126px;overflow:hidden;border-radius:8px;border:1px solid #B8C8CA;background:#EDF2E9}
 .lh-mini-map .lh-mini-tiles{position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:0}
 .lh-mini-map .lh-mini-tiles img{position:absolute;left:0;top:0;width:256px;height:256px;max-width:none;pointer-events:none;user-select:none}
@@ -7251,7 +7225,6 @@ dialog#elevationDialog{background:#FAF0CA!important;color:#0D3B66!important;bord
 #elevationDialog .elev-geography summary{padding:8px 13px;color:#0D3B66;font-size:13px;font-weight:800;cursor:pointer}
 #elevationDialog .elev-geography summary small{margin-left:12px;font-size:11px;color:#476579;font-weight:500}
 #elevationDialog .lh-elevation-map{height:132px;border-radius:0;border-left:0;border-right:0;border-bottom:0}
-
 
 
 dialog#ridePreviewDialog{background:#FAF0CA!important;color:#0D3B66!important;border-color:#8DA8B6!important}
@@ -7293,7 +7266,7 @@ dialog#ridePreviewDialog{background:#FAF0CA!important;color:#0D3B66!important;bo
  #statsDialog.lh-integrated-view .stats-tabs{padding-top:107px!important}
  #sourceReviewDialog.lh-integrated-view .lh-source-workspace-sidebar{padding-top:114px!important}
 }
- 
+
 .terrain-rail .lh-quicknav{position:relative;z-index:24;overflow:visible!important}
 .terrain-rail .lh-quicknav .lh-nav-entry{position:relative;width:100%;flex:none}
 .terrain-rail .lh-quicknav .lh-nav-entry>button{width:100%;min-width:0}
@@ -7307,7 +7280,7 @@ dialog#ridePreviewDialog{background:#FAF0CA!important;color:#0D3B66!important;bo
 .terrain-rail .lh-nav-utilities>button{min-height:50px;background:#0D3B66!important;color:#FAF0CA!important;border:1px solid #416B8A!important;border-radius:11px;display:grid;justify-items:center;align-content:center;gap:4px;font-size:10px;font-weight:700}
 .terrain-rail .lh-nav-utilities button:hover,.terrain-rail .lh-nav-utilities button:focus-visible{background:#194B74!important;border-color:#8BA9BE!important;color:#FFFDF7!important}
 .terrain-rail .lh-nav-utilities svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
- 
+
 .lh-mini-map[data-map-style="dark"]{background:#092B49!important}
 .lh-mini-map[data-map-style="dark"] .lh-mini-tiles img{filter:invert(.90) hue-rotate(180deg) brightness(.72) saturate(.55)!important}
 .lh-mini-map[data-map-style="light"]{background:#EDF2E9!important}
@@ -7317,7 +7290,7 @@ dialog#ridePreviewDialog{background:#FAF0CA!important;color:#0D3B66!important;bo
 #ridePreviewDialog .ride-preview-map #ridePreviewTiles.satellite{background:#112D38!important}
 #ridePreviewDialog .ride-preview-map #ridePreviewTiles.light img,#ridePreviewDialog .ride-preview-map #ridePreviewTiles.satellite img{filter:none!important}
 #ridePreviewDialog .ride-preview-map #ridePreviewTiles.dark img{filter:invert(.90) hue-rotate(180deg) brightness(.72) saturate(.55)!important}
- 
+
 #ridePreviewDialog .lh-metric-bucket{background:#FAF0CA!important;border:1px solid #D8CEA9!important;border-radius:11px!important;margin:11px 0!important;padding:12px!important}
 #ridePreviewDialog .lh-metric-header{background:transparent!important;color:#0D3B66!important;border-bottom:1px solid #D6CBA6!important;padding-bottom:9px!important}
 #ridePreviewDialog .lh-metric-header h3,#ridePreviewDialog .lh-metric-header strong{color:#0D3B66!important}
@@ -7328,9 +7301,6 @@ dialog#ridePreviewDialog{background:#FAF0CA!important;color:#0D3B66!important;bo
 #ridePreviewDialog .lh-metric-grid .ride-preview-detail strong{color:#0D3B66!important}
 #ridePreviewDialog .lh-metric-icon{background:#0D3B66!important;color:#FAF0CA!important;border:1px solid #4F7B92!important}
 #ridePreviewDialog #ridePreviewSource{color:#3C5B70!important;background:#FAF0CA!important}
- 
-
-
 
 
 @media(min-width:901px){
@@ -7351,17 +7321,17 @@ dialog#ridePreviewDialog{background:#FAF0CA!important;color:#0D3B66!important;bo
  #statsDialog.lh-integrated-view .stats-tabs{padding-top:calc(var(--lh-brand-height) + 20px)!important}
  #sourceReviewDialog.lh-integrated-view .lh-source-workspace-sidebar{padding-top:calc(var(--lh-brand-height) + 22px)!important}
 }
- 
+
 .terrain-rail .lh-nav-utilities{gap:2px!important;padding:10px 0 0!important;border-top:1px solid #416B8A!important}
 .terrain-rail .lh-nav-utilities>button{width:100%!important;min-width:0!important;min-height:65px!important;background:transparent!important;border:1px solid transparent!important;border-radius:10px!important;box-shadow:none!important;font:inherit!important;font-size:11px!important;line-height:1.15!important;font-weight:650!important;gap:6px!important;color:#FAF0CA!important}
 .terrain-rail .lh-nav-utilities>button svg{width:21px!important;height:21px!important;stroke-width:1.8!important}
 .terrain-rail .lh-nav-utilities>button:hover,.terrain-rail .lh-nav-utilities>button:focus-visible{background:#174C75!important;color:#FFFDF7!important;border-color:transparent!important}
 .terrain-rail .lh-nav-utilities>button:focus-visible{outline:2px solid #F4D35E!important;outline-offset:0!important}
- 
+
 .terrain-rail .lh-nav-flyout .lh-flyout-panel{padding:8px!important;gap:3px!important}
 .terrain-rail .lh-nav-flyout .lh-flyout-panel>strong{display:block!important;background:#E6EDDF!important;border-bottom:1px solid #C3D2CA!important;border-radius:7px!important;padding:9px 10px!important;margin-bottom:4px!important;color:#31556E!important;text-transform:uppercase!important;letter-spacing:.075em!important;font-size:10px!important;font-weight:800!important;pointer-events:none!important;cursor:default!important}
 .terrain-rail .lh-nav-flyout .lh-flyout-panel>button{font-weight:680!important}
- 
+
 @media(min-width:1100px) and (min-height:620px){
  dialog#elevationDialog{width:min(1480px,97vw)!important;max-width:97vw!important;height:94dvh!important;max-height:94dvh!important;padding:0!important;overflow:hidden!important}
  #elevationDialog .elev-shell{height:100%!important;max-height:none!important;overflow:hidden!important;display:flex!important}
@@ -7405,20 +7375,18 @@ dialog#ridePreviewDialog{background:#FAF0CA!important;color:#0D3B66!important;bo
  #elevationDialog .elev-details>div{padding:4px 7px!important}
  #elevationDialog .elev-foot p{font-size:9px!important}
 }
- 
+
 #elevationDialog .elev-camera-presets{position:absolute;z-index:4;right:12px;top:11px;display:flex;gap:3px;padding:4px;border-radius:10px;border:1px solid #557790;background:#082841e8;box-shadow:0 6px 19px #06182b55}
 #elevationDialog .elev-camera-presets button{padding:6px 10px!important;background:transparent!important;border:1px solid transparent!important;border-radius:6px!important;color:#FAF0CA!important;font-size:11px!important;font-weight:700!important}
 #elevationDialog .elev-camera-presets button:hover{background:#174C75!important;color:#FFFDF7!important}
 #elevationDialog .elev-camera-presets button[aria-pressed="true"]{background:#F4D35E!important;color:#0D3B66!important;border-color:#F4D35E!important}
 
 
- 
 #statsDialog .lh-activity-action{position:relative;min-width:0}
 #statsDialog .lh-activity-action>.ride-list-item{width:100%;height:100%;padding-right:60px!important}
 #statsDialog .lh-activity-3d{position:absolute;right:9px;top:50%;transform:translateY(-50%);min-width:40px;height:32px;padding:4px 8px;border-radius:7px;border:1px solid #F4D35E!important;background:#F4D35E!important;color:#0D3B66!important;font-size:11px;font-weight:850;z-index:1;letter-spacing:.02em}
 #statsDialog .lh-activity-3d:hover{background:#FFDE81!important;border-color:#FFDE81!important}
 #statsDialog .lh-activity-3d:focus-visible{outline:3px solid #FFFDF7!important;outline-offset:2px!important}
-
 
 
 #statsDialog .insights-main{--lh-stat-ink:#0D3B66;--lh-stat-sub:#35546C;--lh-stat-paper:#FFFDF7}
@@ -7443,7 +7411,7 @@ dialog#ridePreviewDialog{background:#FAF0CA!important;color:#0D3B66!important;bo
 #statsDialog .insights-main .insights-content-card:not(.analytics-card) strong{color:#0D3B66!important}
 #statsDialog .insights-main .insights-content-card:not(.analytics-card) p,
 #statsDialog .insights-main .insights-content-card:not(.analytics-card) small{color:#35546C!important}
- 
+
 #statsDialog #statsAdvanced .analytics-card{background:#0D3B66!important;color:#FFFDF7!important;border:1px solid #597A90!important}
 #statsDialog #statsAdvanced .analytics-card h4,#statsDialog #statsAdvanced .analytics-card h5,
 #statsDialog #statsAdvanced .analytics-card .analytics-card-head h5,
@@ -7467,10 +7435,10 @@ dialog#ridePreviewDialog{background:#FAF0CA!important;color:#0D3B66!important;bo
 #statsDialog .insights-main .data-pagination,#statsDialog .insights-main .analytics-guidance{color:#35546C!important}
 #statsDialog .insights-main .stats-sport-card .sport-row,#statsDialog .insights-main .stats-sport-card .bike-row{background:#FFFDF7!important;color:#0D3B66!important}
 #statsDialog .insights-main .stats-sport-card .sport-row *,#statsDialog .insights-main .stats-sport-card .bike-row *{color:#0D3B66!important}
- 
+
 #statsDialog .insights-main .metric .muted,#statsDialog .insights-main .metric span,
 #statsDialog .insights-main .record-metric .muted{color:#35546C!important}
- 
+
 #sourceReviewDialog:not(.lh-integrated-view){background:#FAF0CA!important;color:#0D3B66!important}
 #sourceReviewDialog:not(.lh-integrated-view) .lh-source-workspace-main{width:100%!important;max-width:none!important;padding:14px 20px 16px!important}
 #sourceReviewDialog:not(.lh-integrated-view) .dialog-head{display:flex!important;align-items:center!important;justify-content:space-between!important;gap:22px!important;width:100%!important;margin:0 0 14px!important;padding:20px 24px!important;border-radius:12px 12px 3px 3px!important;background:#0D3B66!important}
@@ -7478,7 +7446,7 @@ dialog#ridePreviewDialog{background:#FAF0CA!important;color:#0D3B66!important;bo
 #sourceReviewDialog:not(.lh-integrated-view) .dialog-head h2{color:#FFFDF7!important;font-size:23px!important;line-height:1.22!important;margin:0 0 7px!important}
 #sourceReviewDialog:not(.lh-integrated-view) .dialog-head p{color:#DCE8EA!important;font-size:13px!important;line-height:1.5!important;margin:0!important;max-width:63ch!important}
 #sourceReviewDialog:not(.lh-integrated-view) .dialog-head button{flex:none!important;background:#F4D35E!important;color:#0D3B66!important;border-color:#E2BC44!important}
- 
+
 #elevationDialog .elev-spatial{min-width:0;min-height:0;display:flex;flex-direction:column;gap:9px}
 #elevationDialog .elev-spatial .elev-geography{flex:none;min-height:0!important}
 #elevationDialog .elev-spatial .elev-geography summary{font-size:12px!important;padding:7px 12px!important}
@@ -7509,12 +7477,12 @@ dialog#ridePreviewDialog{background:#FAF0CA!important;color:#0D3B66!important;bo
  #elevationDialog .elev-controls label{font-size:11.5px!important}
  #elevationDialog .elev-foot p{font-size:11px!important}
 }
- 
+
 #statsDialog .lh-record-hover .lh-hover-elevation[hidden]{display:none!important}
 #statsDialog .lh-record-hover .lh-hover-elevation{padding:6px 8px 4px;margin-top:8px;background:#EFF2E8;border:1px solid #C4D1CA;border-radius:8px}
 #statsDialog .lh-record-hover .lh-hover-elevation-label{font-size:10px!important;color:#0D3B66!important;font-weight:800!important;letter-spacing:.075em}
 #statsDialog .lh-record-hover .lh-hover-elevation canvas{position:static!important;display:block!important;width:100%!important;height:82px!important;border:0!important;pointer-events:none!important;background:transparent!important}
- 
+
 #statsDialog .lh-activity-action>.ride-list-item{padding-right:150px!important}
 #statsDialog .lh-activity-action>.lh-activity-3d{right:89px!important;top:50%!important;min-width:42px!important}
 #statsDialog .lh-activity-action>.lh-activity-flyover{position:absolute;right:9px;top:50%;transform:translateY(-50%);height:32px;min-width:74px;padding:4px 7px;border-radius:7px;background:#FFFDF7!important;border:1px solid #AFBDC3!important;color:#0D3B66!important;font-size:11px;font-weight:800;z-index:2}
@@ -7522,14 +7490,13 @@ dialog#ridePreviewDialog{background:#FAF0CA!important;color:#0D3B66!important;bo
 #statsDialog .lh-activity-action>.lh-activity-flyover:focus-visible{outline:2px solid #F4D35E!important;outline-offset:2px!important}
 
 
-
 #statsDialog .insights-main .lh-activity-action>.ride-list-item{background:#174C75!important;border-color:#5F849B!important;color:#FFFDF7!important}
 #statsDialog .insights-main .lh-activity-action>.ride-list-item strong{color:#FFFDF7!important}
 #statsDialog .insights-main .lh-activity-action>.ride-list-item span{color:#E2EFF2!important}
 #statsDialog .insights-main .lh-activity-action>.ride-list-item:hover{background:#24587A!important;border-color:#F4D35E!important}
- 
+
 #sourceReviewDialog:not(.lh-integrated-view) .dialog-head>div{max-width:620px!important}
- 
+
 #statsDialog .insights-main .v121-compare-header{background:#0D3B66!important;color:#FFFDF7!important}
 #statsDialog .insights-main .v121-compare-header span{color:#FFFDF7!important}
 #statsDialog .insights-main .v121-compare-metric-row:not(.v121-compare-header){background:#FFFDF7!important;color:#0D3B66!important}
@@ -7539,7 +7506,6 @@ dialog#ridePreviewDialog{background:#FAF0CA!important;color:#0D3B66!important;bo
 #statsDialog .insights-main .v121-compare-trends{background:#0D3B66!important;border-color:#4D728B!important}
 #statsDialog .insights-main .v121-compare-trend-head strong,#statsDialog .insights-main .v121-compare-trend-head p,#statsDialog .insights-main .v121-compare-trend-head label,#statsDialog .insights-main .v121-compare-legend{color:#FFFDF7!important}
 #statsDialog .insights-main .v121-compare-trend-head select{background:#FFFDF7!important;color:#0D3B66!important}
-
 
 
 </style><style id="settings-design-styles">
@@ -7646,11 +7612,11 @@ body>header .brand-text h1{font-size:21px!important;font-weight:850!important;le
 body>header .brand-text .lh-brand-slogan{font-size:11.5px!important;line-height:1.42!important;max-width:308px!important;color:#F0F3ED!important;font-weight:550!important}
 body>header .brand-credit{font-size:12px!important;color:#E8F0F2!important;letter-spacing:.004em!important;margin-top:2px!important}
 body>header .brand-credit a{color:#F4D35E!important;font-weight:790!important;text-decoration-thickness:1px;text-underline-offset:3px}
- 
+
 #settingsDialog .settings-nav{display:flex!important;flex-direction:column!important}
 #settingsDialog .lh-about-rail-separator{margin-top:auto!important;border-top:1px solid #426A85!important;min-height:16px!important}
 #settingsDialog .lh-about-tab{border:1px solid #7894A7!important;background:#154A6E!important}
-#settingsDialog .settings-category:before{display:none!important}  
+#settingsDialog .settings-category:before{display:none!important}
 #settingsDialog .lh-about-hero{background:linear-gradient(125deg,#103E64,#215A7D 68%,#0D3B66);border:1px solid #6A95AC;border-radius:15px;padding:24px 25px;box-shadow:inset 0 1px #ffffff45,0 8px 16px #0D3B661c;color:#fff}
 #settingsDialog .lh-about-hero .lh-about-edition{color:#F4D35E!important;font-size:11px;font-weight:800;letter-spacing:.12em}
 #settingsDialog .lh-about-hero h3{font-size:24px;margin:8px 0 6px;color:#FFFDF7!important;letter-spacing:-.035em}
@@ -7662,7 +7628,7 @@ body>header .brand-credit a{color:#F4D35E!important;font-weight:790!important;te
 #settingsDialog .lh-about-values-grid strong{color:#0D3B66!important}
 #settingsDialog .lh-about-values-grid p{color:#35566E!important;font-size:12px;line-height:1.5!important}
 #settingsDialog .lh-about-links a,#settingsDialog .lh-about-story a{color:#0D3B66!important;font-weight:780!important;text-decoration:underline!important}
- 
+
 #elevationDialog .elev-stage{position:relative!important}
 #elevationDialog .lh-spatial-telemetry{position:absolute;bottom:12px;left:13px;right:13px;z-index:4;color:#FFFDF7;background:#082944e6;border:1px solid #95B3C5;border-radius:12px;padding:8px 11px 9px;box-shadow:0 8px 26px #07152488,0 0 0 1px #f4d35e2c;backdrop-filter:blur(7px);pointer-events:none}
 #elevationDialog .lh-sensor-title{display:flex;justify-content:space-between;gap:6px;color:#F4D35E;font-weight:800;font-size:10px;letter-spacing:.12em;line-height:1.2}
@@ -7676,7 +7642,7 @@ body>header .brand-credit a{color:#F4D35E!important;font-weight:790!important;te
 #flyoverDialog .flyover-metrics strong{font-variant-numeric:tabular-nums!important}
 @media(max-height:800px){#elevationDialog .lh-spatial-telemetry{bottom:9px!important;padding:6px 8px!important}#elevationDialog .lh-sensor-row{margin-top:4px!important}#elevationDialog .lh-sensor-row strong{font-size:12px!important}}
 @media(max-width:1100px){#settingsDialog .lh-about-values-grid{grid-template-columns:1fr}#flyoverDialog .flyover-metrics{grid-template-columns:repeat(2,minmax(0,1fr))!important}}
- 
+
 @media(min-width:1000px) and (hover:hover){
  #statsDialog #facts .record-metric,#statsDialog #milestones .record-metric,#statsDialog #metricGrid .metric,#statsDialog .insights-activities-card{transform:translate3d(0,0,0)!important;box-shadow:0 3px 0 #D5C99F,0 8px 19px #0D3B6619!important;transition:transform .2s cubic-bezier(.2,.85,.2,1),box-shadow .2s!important;transform-style:preserve-3d}
  #statsDialog #facts .record-metric:hover,#statsDialog #facts .record-metric:focus-within,#statsDialog #milestones .record-metric:hover,#statsDialog #milestones .record-metric:focus-within,#statsDialog #metricGrid .metric:hover,#statsDialog .insights-activities-card:hover{transform:perspective(1000px) rotateX(1.2deg) translate3d(0,-3px,5px)!important;box-shadow:0 6px 0 #DAC996,0 17px 26px #0D3B662e!important}
@@ -7685,11 +7651,11 @@ body>header .brand-credit a{color:#F4D35E!important;font-weight:790!important;te
 @media(prefers-reduced-motion:reduce){.terrain-rail .lh-nav-entry>button,.terrain-rail .lh-nav-utilities>button,aside>section,#statsDialog .record-metric,#statsDialog #metricGrid .metric{transition:none!important;transform:none!important}}
 </style>
 <style id="spatial-clarity-styles">
- 
+
 body>header .brand:before{display:none!important}
 body>header .brand .logo{transform:none!important;filter:drop-shadow(0 2px 3px #061B32AA)!important;object-fit:contain!important;object-position:center!important;image-rendering:auto!important;perspective:none!important}
 body>header .brand{transform:none!important}
- 
+
 #elevationDialog .lh-spatial-telemetry{position:relative!important;grid-area:sensors!important;display:block!important;inset:auto!important;bottom:auto!important;left:auto!important;right:auto!important;background:transparent!important;box-shadow:none!important;border:0!important;padding:0!important;color:#0D3B66!important;backdrop-filter:none!important;pointer-events:auto!important;min-width:0!important}
 #elevationDialog .lh-sensor-title{font-size:11.5px!important;letter-spacing:.035em!important;color:#0D3B66!important;margin:0 0 6px!important}
 #elevationDialog #elevationSensorTime{color:#35556B!important;font-size:10px!important}
@@ -7714,45 +7680,41 @@ body>header .brand{transform:none!important}
  #elevationDialog .elev-playbar,#elevationDialog .elev-controls{row-gap:3px!important}
  #elevationDialog .elev-spatial .lh-elevation-map{height:160px!important}
 }
- 
+
 #statsDialog .v120-chart-card[style*="background"],#statsDialog .v120-chart-panel[style*="background"]{color:#FFFDF7!important}
 #statsDialog .lh-insight-dark,#statsDialog .lh-insight-dark :is(p,small,span,em,strong,label){color:#FFFDF7!important}
 #statsDialog .v120-chart-panel .muted,#statsDialog .chart-caption,#statsDialog .insights-report-chart .muted{color:#DCE9F0!important}
 #statsDialog .metric-grid .metric[style*="background:#0D3B66"]{color:#FFFDF7!important}
- 
+
 #settingsDialog .lh-about-hero{background-color:#0D3B66!important;background-image:linear-gradient(125deg,#103E64,#215A7D 68%,#0D3B66)!important}
- 
+
 #settingsDialog .settings-panel a:not(.settings-danger a){color:#0D3B66!important;text-decoration:underline!important;text-decoration-thickness:1.5px!important;text-underline-offset:2px!important}
 #settingsDialog .settings-panel a:hover{color:#092947!important}
- 
+
 #statsDialog .v120-compare-pickers label,#statsDialog .v121-compare-browse,
 #statsDialog .v121-compare-browse span{color:#0D3B66!important}
 #statsDialog .v120-compare-pickers :is(select,input){color:#FFFDF7!important;background:#0D3B66!important;border:1px solid #42708F!important}
 #statsDialog .v120-compare-pickers :is(select,input)::placeholder{color:#D7E7EA!important}
 #statsDialog #statAccuracy{color:#DCE9F0!important}
- 
+
 #statsDialog .record-metric[style*="background-color: rgb(13, 59, 102)"]{color:#FFFDF7!important}
- 
+
 </style>
 <style id="lh-ui-quality-styles">
- 
+
 body>header .brand,body>header .brand .logo{border:0!important;border-radius:0!important;clip-path:none!important;background:transparent!important;box-shadow:none!important;transform:none!important;filter:none!important;perspective:none!important}
 body>header .brand::before,body>header .brand::after{content:none!important;display:none!important}
 body>header .brand .logo{object-fit:contain!important;width:39px!important;height:43px!important;min-width:39px!important;padding:0!important;margin:0!important;mix-blend-mode:normal!important}
 body>header .brand-text{padding-left:1px!important}
 #statsDialog .insights-heading{gap:0!important}
 #statsDialog .insights-topbar .insights-heading h2{margin-left:0!important}
- 
+
 #statsDialog .lh-activity-action>.lh-activity-3d{min-width:66px!important;right:92px!important;color:#FFFDF7!important;background:#0D3B66!important;border:1px solid #C6D7DC!important;box-shadow:none!important;outline:0!important;filter:none!important}
 #statsDialog .lh-activity-action>.lh-activity-flyover{right:8px!important;min-width:78px!important;outline:0!important;box-shadow:none!important;filter:none!important}
 #statsDialog .lh-activity-action>.lh-activity-3d:hover,#statsDialog .lh-activity-action>.lh-activity-flyover:hover{background:#F4D35E!important;color:#0D3B66!important;border-color:#BD941F!important;box-shadow:0 2px 0 #A78837!important;outline:0!important;filter:none!important;transform:translateY(-50%)!important}
 #statsDialog .lh-activity-action>.lh-activity-3d:focus-visible,#statsDialog .lh-activity-action>.lh-activity-flyover:focus-visible{outline:2px solid #F4D35E!important;outline-offset:2px!important}
 #statsDialog .lh-activity-action>.ride-list-item{padding-right:168px!important}
- 
 
-
-
- 
 
 body>header .brand{background:linear-gradient(142deg,#205278 0%,#0D3B66 57%,#092F53 100%)!important;border-right:1px solid #4B7896!important;border-bottom:3px solid #071F37!important;box-shadow:inset 0 1px 0 #ffffff2b,inset 5px 0 0 #F4D35E4d,0 5px 14px #0921354d!important;transform:none!important;position:relative!important}
 body>header .brand .logo{width:52px!important;height:58px!important;min-width:52px!important;object-fit:contain!important;transform:none!important;filter:drop-shadow(0 5px 4px #03182baf)!important;clip-path:none!important;border:0!important;border-radius:0!important}
@@ -7790,7 +7752,7 @@ body>header .brand-credit{font-size:11px!important;color:#ECF1F2!important}
 #statsDialog #dataTable .data-excluded{color:#7D4A00!important;font-weight:700!important}
 #statsDialog .data-studio :is(.data-summary,.data-note,.data-pagination,#dataPageStatus){color:#35556B!important;opacity:1!important}
 #statsDialog .data-studio .data-pagination button{border-radius:7px!important;box-shadow:none!important}
- 
+
 #statsDialog #statsYearbook :is(.metric,.v120-card,.yearbook-card,.record-metric,.sport-row,.bike-row){background:#FFFDF7!important;color:#0D3B66!important;border:1px solid #D0D9D5!important;box-shadow:none!important}
 #statsDialog #statsYearbook :is(.metric,.v120-card,.yearbook-card,.record-metric,.sport-row,.bike-row) :is(strong,h2,h3,h4,h5,b){color:#0D3B66!important;text-shadow:none!important;opacity:1!important}
 #statsDialog #statsYearbook :is(.metric,.v120-card,.yearbook-card,.record-metric,.sport-row,.bike-row) :is(p,span,small,label,.muted){color:#35556B!important;opacity:1!important}
@@ -7798,7 +7760,7 @@ body>header .brand-credit{font-size:11px!important;color:#ECF1F2!important}
 #statsDialog #statsYearbook .v120-card :is(a,button){color:#0D3B66!important}
 #statsDialog #statsYearbook .v120-card button.primary{background:#F4D35E!important;color:#0D3B66!important}
 #statsDialog #statsYearbook :is(.v120-toolbar label,#yearbookStatus){color:#35556B!important}
- 
+
 
 #statsDialog #statsAdvanced .advanced-graph,
 #statsDialog #statsAdvanced .advanced-graph-grid>.advanced-graph{background:#FFFDF7!important;border:0!important;border-radius:0!important;box-shadow:none!important;padding:16px 12px!important;color:#0D3B66!important;border-bottom:1px solid #D3D5CB!important}
@@ -7810,7 +7772,7 @@ body>header .brand-credit{font-size:11px!important;color:#ECF1F2!important}
 #statsDialog #statsAdvanced .advanced-table{background:#FFFDF7!important;color:#0D3B66!important;border:0!important}
 #statsDialog #statsAdvanced .advanced-table summary{background:#F1EEDC!important;color:#0D3B66!important;border-radius:5px!important;padding:8px 10px!important}
 #statsDialog #statsAdvanced .advanced-table :is(td,th){color:#0D3B66!important;border-color:#D9DDD6!important}
- 
+
 #statsDialog #statsAnalytics .analytics-card{background:#FFFDF7!important;color:#0D3B66!important;border:1px solid #CED5CD!important;box-shadow:none!important}
 #statsDialog #statsAnalytics .analytics-card :is(h4,h5,strong,label){color:#0D3B66!important;opacity:1!important}
 #statsDialog #statsAnalytics .analytics-card :is(p,small,span,.muted,.analytics-card-summary){color:#35556B!important;opacity:1!important}
@@ -7822,13 +7784,13 @@ body>header .brand-credit{font-size:11px!important;color:#ECF1F2!important}
 #statsDialog #statsAnalytics .analytics-card :is(.analytics-table,.analytics-card-tools){border-color:#D5D9CC!important;color:#0D3B66!important}
 #statsDialog #statsAnalytics .analytics-card .analytics-table summary{background:#F3F0E7!important;color:#0D3B66!important;border:0!important}
 #statsDialog #statsAnalytics .analytics-card .analytics-card-buttons button{background:#0D3B66!important;color:#FFFDF7!important}
- 
+
 #statsDialog #statsOverview :is(.details-repair,.insights-content-card,.sport-row,.bike-row) :is(.muted,small,p){color:#35556B!important}
 #statsDialog .insights-main .coverage,#statsDialog .insights-main .coverage *{color:#0D3B66!important;opacity:1!important}
 #statsDialog .insights-main .v121-compare-metric-row :is(.v121-a,.v121-b,.v121-delta){opacity:1!important}
 #statsDialog .insights-main .v121-compare-metric-row .v121-b{color:#755000!important}
 #statsDialog .insights-main .insights-footer :is(p,span,.muted,small){color:#35556B!important}
- 
+
 #statsDialog .insights-main :is(details.analytics-table,details.advanced-table,details.data-columns) summary{color:#0D3B66!important}
 #statsDialog .insights-main .stats-story-section>p.muted{color:#35556B!important}
 
@@ -7840,7 +7802,7 @@ body>header .brand-credit{font-size:11px!important;color:#ECF1F2!important}
 #statsDialog .insights-main #statsData #dataTable td.data-name button,
 #statsDialog .insights-main #statsData #dataTable td :is(a,button){color:#0D3B66!important;background:transparent!important;border:0!important;padding:0!important;border-radius:0!important;box-shadow:none!important;text-decoration:underline!important;text-underline-offset:3px!important}
 
- 
+
 body>header .brand{
   background:linear-gradient(180deg,#113F6A 0%,#103C65 60%,#0D365C 100%)!important;
   border:0!important;border-right:1px solid #3D6783!important;
@@ -7855,8 +7817,7 @@ body>header .brand-text h1{font-size:21px!important;letter-spacing:-.045em!impor
 body>header .brand-credit{background:none!important;border:0!important;padding:0!important;box-shadow:none!important}
 .workspace>aside .lh-workspace-title::after{content:none!important;display:none!important}
   min-width:65px;font-size:12px!important}
- 
- 
+
 
 .terrain-rail .lh-nav-entry>button{border-radius:12px!important;transition:transform .14s ease,box-shadow .14s ease,background .14s ease!important}
 .terrain-rail .lh-nav-entry>button:hover{transform:translateY(-2px)!important;box-shadow:inset 0 1px 0 #ffffff4D,0 5px 0 #061F36,0 10px 16px #06172888!important}
@@ -7865,7 +7826,6 @@ body>header .brand-credit{background:none!important;border:0!important;padding:0
 @media(prefers-reduced-motion:reduce){.terrain-rail .lh-nav-entry>button{transition:none!important;transform:none!important}}
 
 
- 
 body>header{justify-content:space-between!important;column-gap:clamp(18px,4vw,55px)!important}
 body>header .brand{background:transparent!important;border:0!important;border-radius:0!important;box-shadow:none!important;
  padding:0!important;margin:0!important;min-width:0!important;max-width:100%!important;width:100%!important;
@@ -7877,14 +7837,14 @@ body>header .brand-text h1{font-size:21px!important;line-height:1.06!important;m
 body>header .brand-text>.lh-brand-slogan{max-width:100%!important;line-height:1.35!important;margin:0!important}
 body>header .brand-credit{margin:0!important;line-height:1.35!important}
 body>header .header-actions{flex:0 1 auto!important;min-width:0!important;flex-wrap:wrap!important;justify-content:flex-end!important}
- 
+
 #statsDialog .insights-main .stats-sport-card .sport-summary{display:grid!important;grid-template-columns:minmax(0,1fr)!important;gap:2px!important;min-width:0!important}
 #statsDialog .insights-main .stats-sport-card .sport-row{display:grid!important;grid-template-columns:minmax(0,1fr) minmax(86px,max-content)!important;
  align-items:start!important;column-gap:14px!important;row-gap:4px!important;width:100%!important;min-width:0!important;margin-right:0!important;box-sizing:border-box!important}
 #statsDialog .insights-main .stats-sport-card .sport-row span{min-width:0!important;white-space:normal!important;overflow-wrap:anywhere!important;word-break:normal!important;overflow:visible!important;text-overflow:clip!important;line-height:1.45!important}
 #statsDialog .insights-main .stats-sport-card .sport-row strong{max-width:100%!important;min-width:0!important;white-space:normal!important;text-align:right!important;line-height:1.45!important;overflow-wrap:normal!important}
 #statsDialog .insights-main .stats-sport-card .sport-row.bike-row{margin-left:0!important;padding-left:14px!important}
- 
+
 
 @media(min-width:881px){
  .workspace>.terrain-rail{grid-column:1!important;grid-row:1!important}
@@ -7898,7 +7858,7 @@ body>header .header-actions{flex:0 1 auto!important;min-width:0!important;flex-w
  .workspace>main#map{grid-column:1 / -1!important;grid-row:2!important}
  #lhCalendarWorkspace{grid-column:1 / -1!important;grid-row:2!important;min-height:75vh!important;height:auto!important;max-height:none!important}
 }
- 
+
 
 @media(min-width:901px){
  .terrain-rail .lh-quicknav{gap:7px!important;margin-top:12px!important}
@@ -7923,7 +7883,7 @@ body>header .header-actions{flex:0 1 auto!important;min-width:0!important;flex-w
  .workspace:has(#lhCalendarWorkspace:not([hidden]))>main#map,
  .workspace:has(#lhCalendarWorkspace:not([hidden]))>aside{display:none!important}
 }
- 
+
 #lhCalendarWorkspace[hidden]{display:none!important}
 #lhCalendarWorkspace{grid-column:3 / -1;grid-row:1;z-index:8;position:relative;min-width:0;min-height:0;height:100%;overflow:auto;
  background:radial-gradient(ellipse at 97% 0,#F4D35E28,transparent 34%),linear-gradient(145deg,#F8F5E9,#F0F3EC 63%,#E6EEEC);color:#123753;
@@ -8010,9 +7970,8 @@ body>header .header-actions{flex:0 1 auto!important;min-width:0!important;flex-w
 @media(prefers-reduced-motion:reduce){.lh-cal-days button{transition:none!important}.lh-cal-days button:hover{transform:none!important}}
 
 
- 
 #statsDialog,#lhCalendarWorkspace{--lh-ink:#0D3B66;--lh-edge:#BBD0CC;--lh-light:#FFFDF8;--lh-lift:0 3px 0 #C5D6D1,0 10px 19px #0B345015,inset 0 1px 0 #FFFFFF;--lh-lift-hover:0 6px 0 #B9CDC6,0 18px 26px #0B34501F,inset 0 1px 0 #FFFFFF}
- 
+
 #statsDialog .insights-main article.stats-sport-card{padding:21px 24px 23px!important;overflow:visible!important}
 #statsDialog .insights-main .stats-sport-card #sportSummary{gap:8px!important;min-width:0!important;width:100%!important}
 #statsDialog .insights-main .stats-sport-card #sportSummary .sport-row{grid-template-columns:minmax(0,1fr) minmax(96px,max-content)!important;gap:5px 22px!important;
@@ -8024,7 +7983,7 @@ body>header .header-actions{flex:0 1 auto!important;min-width:0!important;flex-w
 #statsDialog .insights-main .stats-sport-card #sportSummary .sport-row span{font-size:13px!important;line-height:1.5!important;color:#244B66!important}
 #statsDialog .insights-main .stats-sport-card #sportSummary .sport-row strong{font-size:13px!important;font-weight:800!important;color:#0D3B66!important;
  text-align:right!important;line-height:1.5!important;overflow-wrap:anywhere!important;padding-left:7px!important;max-width:100%!important;justify-self:end!important}
- 
+
 #lhCalendarWorkspace{padding:clamp(16px,2vw,28px)!important}
 #lhCalendarWorkspace .lh-cal-shell{max-width:1480px!important}
 #lhCalendarWorkspace .lh-cal-top{padding-bottom:13px!important;gap:14px!important}
@@ -8055,7 +8014,7 @@ body>header .header-actions{flex:0 1 auto!important;min-width:0!important;flex-w
 #lhCalendarWorkspace .lh-cal-ride-actions{gap:8px!important}
 #lhCalendarWorkspace .lh-cal-ride-actions button{min-height:34px!important;font-size:11px!important;padding:7px 11px!important;
  box-shadow:0 2px 0 #BFCFCA!important;background:#EAF1ED!important;color:#0D3B66!important}
- 
+
 #lhCalendarWorkspace .lh-cal-day-list .lh-cal-ride-actions button:first-child{background:#0D3B66!important;border-color:#082B4A!important;
  color:#FFFFFF!important;-webkit-text-fill-color:#FFFFFF!important;opacity:1!important;box-shadow:0 3px 0 #07263E!important}
 #lhCalendarWorkspace .lh-cal-day-list .lh-cal-ride-actions button:first-child:hover{background:#164F7B!important}
@@ -8066,7 +8025,7 @@ body>header .header-actions{flex:0 1 auto!important;min-width:0!important;flex-w
 #lhCalendarWorkspace .lh-cal-board-head{margin-bottom:12px!important}
 #lhCalendarWorkspace .lh-cal-note{margin-top:10px!important}
 #lhCalendarWorkspace .lh-cal-layout:has(.lh-cal-year-grid) .lh-cal-year-details{display:none!important}
- 
+
 #statsDialog .insights-main :is(.insights-content-card,.metric),
 #lhCalendarWorkspace :is(.lh-cal-board,.lh-cal-day-panel,.lh-cal-metric){box-shadow:var(--lh-lift)!important;
  background-image:linear-gradient(160deg,#FFFDF9,#F8FAF4)!important;border-color:var(--lh-edge)!important}
@@ -8077,7 +8036,7 @@ body>header .header-actions{flex:0 1 auto!important;min-width:0!important;flex-w
 #statsDialog .stats-tabs button:hover,.terrain-rail .lh-quicknav button:hover{transform:translateY(-1px)}
 #statsDialog .stats-tabs button:active,.terrain-rail .lh-quicknav button:active,
 #lhCalendarWorkspace :is(.lh-cal-navigation button,.lh-cal-segment button):active{transform:translateY(2px)!important;box-shadow:0 1px 0 #B8C8C2!important}
- 
+
 #statsDialog .lh-dashboard-controls{display:flex;align-items:center;justify-content:space-between;gap:15px;flex-wrap:wrap;
  padding:14px 18px;margin:2px 0 20px;border:1px solid #9EBDCA;border-radius:15px;
  background:linear-gradient(155deg,#F6FAF5 0%,#EEF6F1 100%);box-shadow:0 4px 0 #C3D7D1,0 12px 26px #0B345015,inset 0 1px #FFFFFF}
@@ -8138,7 +8097,6 @@ body>header .header-actions{flex:0 1 auto!important;min-width:0!important;flex-w
  #statsDialog :is(.lh-dashboard-controls-actions button,.lh-dashboard-editor button,#metricGrid .metric):hover{transform:none!important}}
 
 
- 
 #statsDialog .lh-dashboard-controls-actions button:not(.primary),
 #statsDialog .lh-dashboard-editor button:not(.primary){background:#FFFEF8!important;color:#0D3B66!important;-webkit-text-fill-color:#0D3B66!important;border-color:#93B3BE!important}
 #statsDialog .lh-dashboard-controls-actions button:not(.primary)[aria-pressed="true"],
@@ -8152,8 +8110,6 @@ body>header .header-actions{flex:0 1 auto!important;min-width:0!important;flex-w
 @media(max-width:520px){#lhCalendarWorkspace .lh-cal-ride-actions{flex-wrap:wrap!important}}
 
 
- 
- 
 @media(max-width:880px){
  #statsDialog.lh-integrated-view,#sourceReviewDialog.lh-integrated-view{
   top:var(--lh-mobile-rail-bottom,210px)!important;
@@ -8242,7 +8198,6 @@ body>header .header-actions{flex:0 1 auto!important;min-width:0!important;flex-w
  #statsDialog .lh-dash-card:hover{transform:none!important;box-shadow:0 4px 0 #CDDAD3,0 12px 24px #0D3B6616!important}}
 
 
- 
 .terrain-rail .lh-quicknav .lh-nav-entry>button.lh-quicknav-active,
 .terrain-rail .lh-quicknav .lh-nav-entry>button.lh-quicknav-active:hover{
  background:#F4D35E!important;color:#0D3B66!important;-webkit-text-fill-color:#0D3B66!important;border-color:#E3C055!important}
@@ -8310,8 +8265,6 @@ body>header .header-actions{flex:0 1 auto!important;min-width:0!important;flex-w
 @media(prefers-reduced-motion:reduce){#statsDialog .stats-tabs button.lh-context-link:hover,#statsDialog .stats-tabs button.lh-context-link:active{transform:none!important;transition:none!important}}
 
 
- 
-
 @media (min-width:881px) {
  :root {
   --lh-rail-width:84px;
@@ -8363,7 +8316,6 @@ body>header .header-actions{flex:0 1 auto!important;min-width:0!important;flex-w
 }
 
 
- 
 @media (min-width:881px) and (max-width:900px) {
  body>header {
   position:fixed!important;top:0!important;left:0!important;
@@ -8657,7 +8609,6 @@ body>header .header-actions :is(#openSettings,#shutdown){box-shadow:inset 0 1px 
 @media(prefers-reduced-motion:reduce){body>header .header-actions :is(#openSettings,#shutdown){transition:none!important;transform:none!important}}
 
 
-
 .terrain-rail .lh-nav-entry>button.lh-quicknav-active::after{content:none!important;display:none!important;box-shadow:none!important}
 @media (min-width:881px){
  .terrain-rail .lh-quicknav .lh-nav-entry>button:not(.lh-quicknav-active),
@@ -8714,7 +8665,6 @@ body>header .header-actions :is(#openSettings,#shutdown){box-shadow:inset 0 1px 
  .terrain-rail .lh-nav-entry>button:active,.terrain-rail .lh-nav-utilities>button:active{transform:translateY(1px)!important;box-shadow:inset 0 2px 5px #061e3480,0 1px 0 #071e33!important;}
 }
 @media (prefers-reduced-motion:reduce){.terrain-rail .lh-nav-entry>button,.terrain-rail .lh-nav-utilities>button{transition:none!important;transform:none!important;}}
-
 
 
 @media (min-width:901px){
@@ -9012,13 +8962,13 @@ main#map .attribution{top:auto!important;bottom:8px!important;right:10px!importa
       <nav aria-label="Sections within the current view" class="stats-tabs lh-context-rail">
         <div class="lh-context-head"><span class="lh-context-kicker">IN THIS VIEW</span><h3 id="lhContextHeading">Overview</h3><p id="lhContextDescription">Jump directly to what matters.</p></div>
         <div id="lhContextLinks" class="lh-context-links" aria-label="Jump to a section"></div>
-        
+
         <div class="lh-legacy-tabs" hidden aria-hidden="true"><button id="tabOverview" data-stats-tab="overview" role="tab" type="button" aria-controls="statsOverview" tabindex="-1"></button>
         <button aria-controls="statsAnalytics" aria-selected="false" data-stats-tab="analytics" id="tabAnalytics" role="tab" tabindex="-1" type="button"><span class="insights-nav-symbol" aria-hidden="true">◔</span><span><strong>Analytics</strong><small>Patterns &amp; speed</small></span></button>
         <button aria-controls="statsAdvanced" aria-selected="false" data-stats-tab="advanced" id="tabAdvanced" role="tab" tabindex="-1" type="button" hidden><span class="insights-nav-symbol" aria-hidden="true">◈</span><span><strong>Advanced data</strong><small>Garmin &amp; weather</small></span></button>
         <button aria-controls="statsCompare" aria-selected="false" data-stats-tab="compare" id="tabCompare" role="tab" tabindex="-1" type="button"><span class="insights-nav-symbol" aria-hidden="true">⇆</span><span><strong>Compare activities</strong><small>Side-by-side routes</small></span></button>
         <button aria-controls="statsYearbook" aria-selected="false" data-stats-tab="yearbook" id="tabYearbook" role="tab" tabindex="-1" type="button"><span class="insights-nav-symbol" aria-hidden="true">◷</span><span><strong>Year in review</strong><small>Annual highlights</small></span></button>
-        
+
         <button aria-controls="statsActivities" aria-selected="false" data-stats-tab="activities" id="tabActivities" role="tab" tabindex="-1" type="button"><span class="insights-nav-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 18c3-1 2-6 6-6s3 5 7 3 2-8 3-9"/><circle cx="4" cy="18" r="1.5"/><circle cx="20" cy="6" r="1.5"/></svg></span><span><strong>Activities</strong><small>Individual routes</small></span></button>
         <button aria-controls="statsData" aria-selected="false" data-stats-tab="data" id="tabData" role="tab" tabindex="-1" type="button"><span class="insights-nav-symbol" aria-hidden="true">▦</span><span><strong>Data explorer</strong><small>Filter &amp; compare rows</small></span></button>
         <button aria-controls="statsReview" aria-selected="false" data-stats-tab="review" id="tabReview" role="tab" tabindex="-1" type="button" hidden><span class="insights-nav-symbol" aria-hidden="true">◇</span><span><strong>Review anomalies</strong><small id="reviewNavCount">Flagged rides</small></span></button>
@@ -9191,7 +9141,7 @@ main#map .attribution{top:auto!important;bottom:8px!important;right:10px!importa
   </div>
  </div>
 </dialog>
-<dialog id="sourceReviewDialog" class="lh-source-dialog" aria-labelledby="sourceReviewTitle"><div class="dialog-head"><div><h2 id="sourceReviewTitle">Data source priorities</h2><p class="muted">Choose your preferred source for each measurement. One setting applies across your library and future imports.</p></div><button id="closeSourceReview" type="button">Close</button></div><div id="sourceReviewList" class="lh-source-review-list"></div><div id="sourceReviewStatus" role="status" aria-live="polite" class="muted"></div></dialog><dialog id="activityEditDialog" class="v122-review-dialog" aria-labelledby="editActivityTitle"><div class="dialog-head"><div><h2 id="editActivityTitle">Edit activity details</h2><p class="muted">Local corrections to names, gear and summary measurements. Raw FIT, GPX and TCX files are not changed.</p></div><button type="button" id="closeActivityEdit">Close</button></div><form id="activityEditForm"><div class="v122-edit-fields"><label>Name<input id="editRideName" maxlength="300" required></label><label>Activity type<input id="editRideSport" maxlength="80" required></label><label>Date<input id="editRideDate" type="date"></label><label>Known bike / gear<select id="editRideBikeSelect"><option value="">Choose from your library or enter a name</option></select></label><label>Bike / gear name<input id="editRideBike" maxlength="160" placeholder="e.g. Road bike"></label><label>Gear ID (optional)<input id="editRideGearId" maxlength="120"></label><label>Summary distance (km)<input id="editRideDistance" type="number" min="0" max="20000" step="any" placeholder="Not recorded"></label><label>Moving time (minutes)<input id="editRideMoving" type="number" min="0" max="1666666" step="any" placeholder="Not recorded"></label><label>Elapsed time (minutes)<input id="editRideElapsed" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Average speed (km/h)<input id="editRideAvgSpeed" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Maximum speed (km/h)<input id="editRideMaxSpeed" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Climbing (m)<input id="editRideElevation" type="number" min="0" max="1000000" step="any" placeholder="Not recorded"></label><label>Average heart rate (bpm)<input id="editRideHeartRate" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Average power (W)<input id="editRidePower" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Average cadence (rpm)<input id="editRideCadence" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Calories (kcal)<input id="editRideCalories" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Device average temperature (°C)<input id="editRideTemp" type="number" step="any" placeholder="Not recorded"></label><label>Device maximum temperature (°C)<input id="editRideMaxTemp" type="number" step="any" placeholder="Not recorded"></label><label>Weather temperature (°C)<input id="editRideWeatherTemp" type="number" step="any" placeholder="Not recorded"></label><label>Wind speed (km/h)<input id="editRideWind" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Wind gust (km/h)<input id="editRideGust" type="number" min="0" step="any" placeholder="Not recorded"></label></div><section class="v122-speed-review"><div><strong>Review speed estimates</strong><p class="muted">Calculate an average from corrected distance and moving time; inspect GPS samples, elevation changes and similar routes before accepting a possible maximum speed. Recorded telemetry is never rewritten.</p></div><button type="button" id="reviewSpeedEstimate">Analyze speeds</button><div id="speedEstimateStatus" role="status" aria-live="polite"></div><button type="button" id="useSpeedEstimate" hidden>Fill suggested speed fields</button></section><p class="muted">Summary corrections affect library statistics. They do not rewrite the GPS positions, timestamps, device telemetry, or original source files. Original values are kept for restoring.</p><div class="v122-edit-actions"><button id="restoreActivityEdit" type="button" disabled>Restore original details</button><button id="saveActivityEdit" class="primary" type="submit">Save activity</button></div><div id="activityEditStatus" class="muted" role="status" aria-live="polite"></div></form></dialog><dialog id="routeRepairDialog" class="v122-review-dialog" aria-labelledby="routeRepairTitle"><div class="dialog-head"><div><h2 id="routeRepairTitle">Experimental GPS spike repair</h2><p class="muted">Review a proposed route change before applying. No automatic route edits.</p></div><button type="button" id="closeRouteRepair">Close</button></div><p id="routeRepairStatus" role="status" aria-live="polite">Checking GPS track and timestamped samples…</p><canvas id="routeRepairCanvas" width="900" height="270" role="img" aria-label="Comparison of original GPS route in pink and proposed GPS route in green"></canvas><div class="v122-repair-legend"><span>● Original track</span><span>● Proposed track</span></div><div id="routeRepairSummary" class="muted"></div><div id="routeRepairCandidates" class="v122-repair-candidates"></div><div class="v122-edit-actions"><button id="restoreRouteRepair" type="button" hidden>Restore original GPS route</button><button id="applyRouteRepair" type="button" class="primary" disabled>Apply selected repairs</button></div><p class="muted">This conservative detector requires timestamped GPS measurements and proposes only isolated, implausibly fast excursions. Genuine out-and-back routes and larger GPS errors may require manual source-data correction. The original coordinates and telemetry are retained in your local database for restoration; source FIT files are never changed.</p></dialog><dialog id="flyoverDialog" aria-labelledby="flyoverTitle"><div class="flyover-shell"><div class="flyover-top"><div class="flyover-heading"><h2 id="flyoverTitle">3D Flyover</h2><p id="flyoverSubline">Activity replay</p></div><div id="flyoverTerrainBadge" role="status" aria-live="polite">Loading 3D scene…</div><button type="button" id="flyoverClose" aria-label="Close 3D flyover">Back to preview</button></div><div id="flyoverViewport" aria-label="Interactive 3D terrain with a recorded GPS route"></div><div class="flyover-controls"><div class="flyover-actions"><button type="button" id="flyoverPlay" disabled>Play flyover</button><button type="button" id="flyoverFollow" aria-pressed="true">Following rider</button><label>Playback speed <select id="flyoverSpeedControl" aria-label="Flyover playback speed"><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label><label>Surface <select id="flyoverSurface" aria-label="Flyover terrain surface"><option value="relief" selected>3D scenery + satellite</option><option value="satellite">Flat satellite · reference</option></select></label><label>Terrain relief <select id="flyoverRelief" aria-label="Flyover terrain relief"><option value="1">Natural · 1×</option><option value="2.6" selected>Enhanced · 2.6×</option></select></label><label>Camera <select id="flyoverCameraMode" aria-label="Flyover camera view"><option value="scenic" selected>Cinematic · aerial</option><option value="closer">Closer · rider</option></select></label></div><input id="flyoverProgress" type="range" min="0" max="1000" step="1" value="0" disabled aria-label="Scrub 3D activity replay"><div class="flyover-times"><span>Start</span><span id="flyoverPercent">0%</span><span>Finish</span></div><div class="flyover-metrics"><div><span>Distance along route</span><strong id="flyoverDistance">—</strong></div><div><span id="flyoverClockLabel">Recording time</span><strong id="flyoverClock">—</strong></div><div><span>Speed</span><strong id="flyoverSpeed">—</strong></div><div><span>Elevation</span><strong id="flyoverElevation">—</strong></div><div><span>Heart rate</span><strong id="flyoverHeart">—</strong></div><div><span>Cadence</span><strong id="flyoverCadence">—</strong></div><div><span>Power</span><strong id="flyoverPower">—</strong></div><div><span>Temperature</span><strong id="flyoverTemp">—</strong></div></div><p class="flyover-disclosure">Flyover loads MapLibre, satellite imagery, elevation tiles and optional OpenStreetMap-based 3D building tiles on demand. Providers can see your IP address and viewed map area; your activity library is not uploaded.</p><div id="flyoverStatus" role="status" aria-live="polite"></div></div></div></dialog><dialog id="welcomeDialog" aria-labelledby="welcomeTitle"><div class="welcome-icon" aria-hidden="true">✦</div><h2 id="welcomeTitle">Welcome to LibreHeatmaps</h2><p>Your own GPS heatmaps and activity history, on your computer. Get started by importing a complete Strava or Garmin account ZIP (no extraction needed) or individual FIT, GPX, or TCX tracks.</p><div class="welcome-steps"><strong>Have a Strava account?</strong><span>Strava → Settings → My Account → Download My Account → Get Started. Select the entire downloaded ZIP here when it arrives—do not extract it or select the activity files individually.</span><strong>Have a Garmin account?</strong><span>Select your complete Garmin account export ZIP as downloaded. LibreHeatmaps also reads FIT tracks stored inside its nested ZIP files.</span></div><p class="welcome-privacy">Your GPS data stays on this device. Online map backgrounds request map tiles from external providers.</p><div class="welcome-actions"><button id="welcomeLater" type="button">Explore first</button><button id="welcomeImport" type="button" class="primary">Import my GPS data</button></div></dialog><dialog id="settingsDialog"><div class="dialog-head"><div class="settings-dialog-brand"><img alt="" aria-hidden="true" height="44" src="/logo.png" width="44"/><div><h2>Settings</h2><div class="muted">Customize the map and manage locally stored activity data</div></div></div><button aria-label="Close settings" class="settings-close" id="closeSettings" title="Close settings" type="button">×</button></div><div class="settings-layout"><nav class="settings-nav" id="settingsCategories" role="tablist" aria-label="Settings sections" aria-orientation="vertical"><div class="settings-nav-caption">PREFERENCES</div><button class="settings-category" type="button" id="settingsTab-appearance" data-settings-category="appearance" role="tab" aria-controls="settingsPanel-appearance" aria-selected="true" tabindex="0"><strong>Appearance</strong><small>Map & display</small></button><button class="settings-category" type="button" id="settingsTab-imports" data-settings-category="imports" role="tab" aria-controls="settingsPanel-imports" aria-selected="false" tabindex="-1"><strong>Imports & connections</strong><small>Files, Garmin & Strava</small></button><button class="settings-category" type="button" id="settingsTab-insights" data-settings-category="insights" role="tab" aria-controls="settingsPanel-insights" aria-selected="false" tabindex="-1"><strong>Insights</strong><small>Statistics & insights</small></button><button class="settings-category" type="button" id="settingsTab-library" data-settings-category="library" role="tab" aria-controls="settingsPanel-library" aria-selected="false" tabindex="-1"><strong>Library & backups</strong><small>Local library & backups</small></button><button class="settings-category" type="button" id="settingsTab-updates" data-settings-category="updates" role="tab" aria-controls="settingsPanel-updates" aria-selected="false" tabindex="-1"><strong>Updates</strong><small>Software updates</small></button><div class="lh-about-rail-separator" aria-hidden="true"></div><button class="settings-category lh-about-tab" type="button" id="settingsTab-about" data-settings-category="about" role="tab" aria-controls="settingsPanel-about" aria-selected="false" tabindex="-1"><strong>About LibreHeatmaps</strong><small>Our story & values</small></button></nav><div class="settings-panels" id="settingsPanels"><div class="settings-panel" id="settingsPanel-appearance" role="tabpanel" aria-labelledby="settingsTab-appearance" data-settings-panel="appearance"><div class="settings-panel-head"><p class="settings-kicker">Map & display</p><h2>Appearance</h2><p>Choose units, map backgrounds and heatmap colors</p></div><section class="settings-section"><h2>Appearance</h2><div class="field"><label for="settingsActivityFocus">Activity focus</label><select id="settingsActivityFocus"><option value="cycling">Cycling · default</option><option value="foot">Running &amp; walking</option><option value="all">All GPS activities</option></select><small>Switch between cycling, running/walking and all activities. This changes visible data and terminology, never original files. Also available in the sidebar.</small></div><div class="field"><label for="settingsUnits">Display units</label><select id="settingsUnits"><option value="mi">Miles, mph, feet and °F</option><option value="km">Kilometers, km/h, meters and °C</option></select></div><div class="field"><label for="palette">Heat color scale</label><select id="palette"><option value="classic">Purple → red → orange → white</option><option value="ember">Ember · red → orange → gold</option><option value="violet">Violet · purple → magenta → white</option><option value="ocean">Ocean · blue → cyan → white</option><option value="forest">Forest · teal → lime → yellow</option></select><div aria-label="Selected heat scale preview" class="palette-preview" id="palettePreview" role="img"></div><div class="palette-ends"><span>Less traveled</span><span>More traveled</span></div></div><div class="field"><label for="defaultMap">Default map background</label><select id="defaultMap"><option value="dark">Dark</option><option value="light">Light</option><option value="satellite">Satellite</option></select></div><p class="muted settings-note">Changes can be previewed immediately and saved to your local data folder. Close without saving to discard them. Online map tiles can be disabled in Map view at any time.</p><button id="resetAppearance">Restore appearance defaults</button></section></div><div class="settings-panel" id="settingsPanel-imports" role="tabpanel" aria-labelledby="settingsTab-imports" data-settings-panel="imports" hidden><div class="settings-panel-head"><p class="settings-kicker">Files & connected accounts</p><h2>Imports & connections</h2><p>Automatic file imports, Garmin and Strava GPX</p></div><section class="settings-section" id="fileImportSettings"><h2>File imports</h2><p class="muted settings-note">Use the top-left Import button or drag-and-drop for manual files. Automatic imports and account connections are optional.</p><div class="settings-watch"><h3>Your automatic import folder</h3><p class="muted settings-note">Choose any existing local or network folder. New FIT, GPX, TCX, KML, KMZ, GeoJSON, coordinate CSV and recognized .gps files import on startup and about every 15 seconds while open. Nothing is moved or deleted; subfolders are not scanned. Leave blank to disable.</p><label for="watchFolder">Watched activity folder</label><input autocomplete="off" id="watchFolder" placeholder="Leave blank to turn automatic import off" spellcheck="false" type="text"/><div class="settings-actions"><div><small id="watchStatus" role="status">Automatic import is off.</small></div><button id="watchBrowse" type="button">Choose folder…</button><button id="watchRescan" type="button">Scan now</button></div></div><div class="settings-watch garmin-cloud-panel"><h3>Garmin wireless activity sync</h3><p class="muted settings-note">Wirelessly import original FIT recordings through Garmin Connect using your Personal API key. Checks run at startup, on your chosen timer, or with Sync now. If you select a watched folder, downloaded originals can also be saved there. Garmin Connect—not your PC—receives the Edge's Wi-Fi uploads.</p><p class="muted settings-note"><a href="https://connect.garmin.com/" rel="noopener noreferrer" target="_blank">Open Garmin Connect to create a Personal API key</a> · <a href="https://developer.garmin.com/gc-developer-program/personal/personal-faq/" rel="noopener noreferrer" target="_blank">Garmin's setup instructions</a></p><label for="garminPersonalKey">Personal API key (only needed when connecting or replacing it)</label><input autocomplete="new-password" id="garminPersonalKey" placeholder="Paste your personal Garmin API key" spellcheck="false" type="password"/><div class="settings-actions"><div><small aria-live="polite" id="garminPersonalStatus" role="status">Wireless sync is not connected.</small></div><button id="garminPersonalConnect" type="button">Connect Garmin</button><button id="garminPersonalSync" type="button">Sync now</button><button id="garminPersonalDisconnect" type="button">Disconnect</button></div><div class="settings-actions"><div><strong>Import complete Garmin history</strong><small>For older rides beyond your chosen recent-activity limit. Reviews 50 activities per batch, waits between batches, and resumes after restarting LibreHeatmaps. Original recordings and saved settings are preserved.</small><small id="garminHistoryStatus" role="status" aria-live="polite">Not started</small></div><button id="garminHistoryStart" type="button">Import full history</button><button id="garminHistoryPause" type="button" disabled>Pause</button></div><div class="settings-actions"><div><strong>Automatic Garmin checks</strong><small>Pause scheduled checks without disconnecting your account or deleting activities. Manual Sync now remains available. Pausing also suspends automatic full-history progress until re-enabled.</small></div><label class="anomaly-setting"><input id="garminAutoSyncEnabled" type="checkbox" checked/><span>Enabled</span></label></div><div class="field"><label for="garminSyncPreset">Automatic Garmin sync interval</label><select id="garminSyncPreset"><option value="15">Every 15 minutes</option><option value="30">Every 30 minutes</option><option selected="" value="60">Every hour · default</option><option value="120">Every 2 hours</option><option value="240">Every 4 hours</option><option value="custom">Custom interval…</option></select><label for="garminSyncCustom" hidden="" id="garminSyncCustomLabel">Custom interval (minutes, 15–1440)</label><input hidden="" id="garminSyncCustom" max="1440" min="15" step="1" type="number" value="60"/><small>Checks on startup, at this interval, and on demand. Save settings to apply.</small></div><div class="field"><label for="garminRecentCount">Recent Garmin activities to check (1–100)</label><input id="garminRecentCount" type="number" min="1" max="100" step="1" value="25" inputmode="numeric"/><small>Default 25, maximum 100 per scheduled recent check. Garmin may return fewer than requested. This does not scan your full account; use Import full history below for older recordings. Continuous history import resumes after restarts.</small></div><p class="muted settings-note">Requires Garmin Connect and internet access. Disconnect deletes the local key; revoke it in Garmin Connect to invalidate it remotely.</p></div><div class="garmin-usb-panel"><strong>Garmin via USB</strong><p class="muted">Connect your Edge using a USB data cable. Find saved FIT rides, copy them into your local archive, and import—without Garmin Connect or Strava.</p><button id="garminScan" type="button">Find connected Garmin</button><div hidden="" id="garminUsbFound"><label for="garminUsbDevice">Connected device</label><select id="garminUsbDevice"></select><button class="primary full" id="garminUsbImport" type="button">Copy &amp; import FIT rides</button></div><button id="garminOpenArchive" type="button">Open local FIT archive</button><div aria-live="polite" class="muted" id="garminUsbStatus" role="status">USB mass-storage Garmin devices only. Recordings on the device are never deleted.</div></div><div class="settings-watch strava-sync-panel" id="stravaSettings"><h3>Strava GPX sync · no developer API</h3><p class="muted settings-note">Import a Strava history ZIP once, then check the latest 25 activities by default (configurable from 1 to 50) for missing GPX routes. Automatic checks require a separate one-time browser sign-in. This is unofficial website automation, prohibited by Strava's terms and subject to interruption; use only if you accept that limitation.</p><label class="toggle" for="stravaTerms"><input id="stravaTerms" type="checkbox"/> I understand this uses an unofficial Strava website workflow and may be restricted by Strava's terms.</label><div class="settings-actions"><div><strong>Experimental automatic GPX sync · separate sign-in</strong><small>Sign in through the dedicated browser profile. Your existing browser cookies and passwords are not copied.</small><small>The session survives application updates while valid. Reconnect if Strava expires it.</small><small id="stravaBrowserStatus" role="status">Disconnected. Automated sync requires a separate one-time sign-in.</small></div><button id="stravaBrowserConnect" type="button">Sign in for auto-sync</button><button id="stravaBrowserSync" type="button">Sync now</button><button id="stravaBrowserDisconnect" type="button">Disconnect &amp; delete session</button></div><div class="settings-actions"><div><strong>Automatic Strava checks</strong><small>Pause scheduled checks without disconnecting your account or deleting activities. Manual Sync now remains available.</small></div><label class="anomaly-setting"><input id="stravaAutoSyncEnabled" type="checkbox" checked/><span>Enabled</span></label></div><div class="field"><label for="stravaSyncPreset">Automatic Strava GPX sync interval</label><select id="stravaSyncPreset"><option value="15">Every 15 minutes</option><option value="30">Every 30 minutes</option><option value="60" selected>Every hour · default</option><option value="120">Every 2 hours</option><option value="240">Every 4 hours</option><option value="custom">Custom interval…</option></select><label id="stravaSyncCustomLabel" for="stravaSyncCustom" hidden>Custom interval (minutes, 15–1440)</label><input id="stravaSyncCustom" type="number" min="15" max="1440" step="1" value="60" hidden/><small>Checks on startup, at this interval, and on demand. The newest 25 rides are checked by default; choose 1–50 below. Save settings to apply.</small></div><div class="field"><label for="stravaRecentCount">Recent Strava rides to check (1–50)</label><input id="stravaRecentCount" type="number" min="1" max="50" step="1" value="25" inputmode="numeric"/><small>Default 25. Only missing rides are downloaded; this does not change your saved history.</small></div><p class="muted settings-note">Disconnect deletes the local browser session, not your imported activities. Official Strava OAuth/API access is not part of this connection.</p></div></section></div><div class="settings-panel" id="settingsPanel-insights" role="tabpanel" aria-labelledby="settingsTab-insights" data-settings-panel="insights" hidden><div class="settings-panel-head"><p class="settings-kicker">Statistics & insights</p><h2>Insights</h2><p>Speed filtering and recorded activity measurements</p></div><section class="settings-section"><h2>Statistics &amp; data quality</h2><div class="settings-actions"><div><strong>Custom cycling speed filter</strong><small>Exclude unusually fast rides from speed charts using your chosen limit. Default: 50 mph (80.5 km/h). Routes and ride totals stay unchanged.</small></div><label class="anomaly-setting"><input id="filterSpeedAnomalies" type="checkbox"/><span>Enable filter</span></label></div><div class="field"><label for="speedThreshold">Maximum cycling speed</label><div class="speed-threshold-control"><input aria-describedby="speedThresholdUnit speedThresholdHint" id="speedThreshold" inputmode="decimal" max="200" min="5" step="0.1" type="number" value="50"/><span class="speed-threshold-suffix" id="speedThresholdUnit">mph</span></div><small id="speedThresholdHint">Only affects speed statistics when enabled; units follow your display preference.</small></div><div class="settings-actions smart-filter-row"><div><strong>Experimental · Detect unusual speeds</strong><small>Find exceptional speed outliers compared with similar rides. Works best with 12+ activities; review genuine fast rides before excluding them.</small></div><label class="anomaly-setting"><input id="filterSpeedSmart" type="checkbox"/><span>Enable anomaly filter</span></label></div><p class="muted settings-note" id="anomalyStatus">Both filters are optional and off by default. Your original activities, routes and non-speed totals are never changed.</p><div class="settings-actions"><div><strong>Review flagged rides</strong><small>Review flagged rides and approve genuine performances.</small><small aria-live="polite" class="anomaly-review-count" id="anomalyReviewCount" role="status">Checking saved filters…</small></div><button id="openSpeedReview" type="button">Review anomalies</button></div></section><section class="settings-section"><h2>Garmin &amp; advanced activity data</h2><div class="settings-actions"><div><strong>Show advanced activity insights</strong><small>Show available cadence, power, heart-rate, calories and weather measurements in Statistics and activity previews. Reimporting source FIT/ZIP files can enrich older rides.</small></div><label class="anomaly-setting"><input id="advancedData" type="checkbox"/><span>Enable advanced insights</span></label></div><p class="muted settings-note">Available values come from imported files. Missing values are not estimated.</p></section></div><div class="settings-panel" id="settingsPanel-library" role="tabpanel" aria-labelledby="settingsTab-library" data-settings-panel="library" hidden><div class="settings-panel-head"><p class="settings-kicker">Local library & backups</p><h2>Library & backups</h2><p>Storage, duplicates, backup and restore</p></div><section class="settings-section"><h2>Local data &amp; cache</h2><p class="muted settings-note">Your SQLite activity library stays local. Original source files are not modified by these tools.</p><div class="settings-actions"><div><strong>Refresh rendered map data</strong><small>Discard temporary map calculations and reload the current view. Imported activities remain untouched.</small></div><button id="clearViewCache">Refresh map cache</button></div><section class="v121-duplicates"><h3>Review possible duplicate recordings</h3><p class="muted settings-note">Run an optional, strict comparison of previously imported activities. Nothing is removed automatically. For combined Garmin/Strava recordings, your library-wide source rules decide which source supplies each available field. For separate strict duplicate pairs, you can still archive and restore either recording. Original FIT/GPX files are never deleted.</p><div class="settings-actions lh-source-settings-entry"><div><strong>Choose Garmin, Strava or file measurements</strong><small>Set library-wide preferences for distance, time, elevation, sensors and route data. Configure once; apply to every matching activity.</small></div><button type="button" id="openLibrarySources">Review data sources</button></div><div class="settings-actions"><div><strong>Find existing duplicates</strong><small>This scan runs only when requested and does not change map loading or your data.</small></div><button id="scanDuplicates" type="button">Scan library</button></div><div aria-live="polite" class="muted" id="duplicateStatus" role="status"></div><div class="v121-duplicate-list" id="duplicatePairs"></div><div class="v121-duplicate-list" id="duplicateArchive"></div></section><details class="settings-subdetails settings-danger"><summary>Delete activity data</summary><div class="settings-actions danger-block"><div><strong>Delete all imported activities</strong><small>Delete only LibreHeatmaps activity records, statistics and import history. Original FIT/GPX files, watched folders, saved account sessions and settings are retained. Connected accounts may reimport missing rides.</small></div><button class="danger" id="clearActivities">Delete local activity data</button></div></details><details class="settings-subdetails settings-storage"><summary>Local data location</summary><div class="local-storage"><strong>Local data location</strong><div class="path-label">Data folder</div><code id="dataFolder">Loading…</code><div class="path-label">SQLite database</div><code id="dataFile">Loading…</code><div class="settings-actions"><div><strong>Open local data folder</strong><small>View your database and diagnostic log in your file manager. Your original exports are never moved or deleted by this control.</small></div><button id="openDataFolder">Open folder</button></div></div></details></section><section class="settings-section"><h2>Portable library</h2><p class="muted settings-note">Library backups contain the original GPS locations and telemetry. Keep backups and exported routes private unless you intend to share those locations.</p><div class="settings-actions"><div><strong>Portable library backup</strong><small>Download a self-contained ZIP of the local SQLite library and settings. Original downloaded FIT/GPX/Strava ZIP files are not included.</small></div><button id="backupLibrary" type="button">Download backup ZIP</button></div><div class="settings-actions"><div><strong>Verify a downloaded backup</strong><small>Check ZIP integrity, database health, and activity count without changing your library. Verify the saved file before clearing activities.</small></div><button id="verifyLibrary" type="button">Verify backup ZIP</button><input accept=".zip" hidden="" id="verifyLibraryFile" type="file"/></div><div class="settings-actions"><div><strong>Restore a library</strong><small>Replace the current local library with a verified LibreHeatmaps backup. Create a backup first; this operation requires confirmation.</small></div><button id="restoreLibrary" type="button">Restore from ZIP</button><input accept=".zip" hidden="" id="restoreLibraryFile" type="file"/></div><div class="muted" id="libraryStatus" role="status"></div></section></div><div class="settings-panel" id="settingsPanel-updates" role="tabpanel" aria-labelledby="settingsTab-updates" data-settings-panel="updates" hidden><div class="settings-panel-head"><p class="settings-kicker">Software updates</p><h2>Updates</h2><p>Check and install verified LibreHeatmaps releases</p></div><section class="settings-section"><h2>Software update</h2><p class="muted settings-note">Current version: <strong id="installedVersion">1.3.2</strong>. LibreHeatmaps checks GitHub in the background after opening and periodically while active. Settings also offers a manual refresh. Only release metadata is requested; activity data stays local. Downloads are SHA-256 verified before installation.</p><div class="settings-actions"><div><strong>Available releases</strong><small>New versions are checked automatically in the background. Refresh manually at any time. Your GPS data is never sent to GitHub.</small></div><button id="checkUpdate">Check for updates</button></div><div class="settings-actions"><div><strong id="updateInstallHeading">Install a verified release</strong><small id="updateInstallHelp">Previous app files are saved together in a dated ZIP inside LibreHeatmaps-backups. Imported activities stay untouched. Restart after updating.</small></div><button disabled="" id="installUpdate">Install update</button></div><div aria-live="polite" class="settings-status" id="updateStatus" role="status"></div><a hidden="" href="https://github.com/Gubna-Tech" id="releaseLink" rel="noreferrer noopener" target="_blank">View release on GitHub</a></section></div><div class="settings-panel" id="settingsPanel-about" role="tabpanel" aria-labelledby="settingsTab-about" data-settings-panel="about" hidden>
+<dialog id="sourceReviewDialog" class="lh-source-dialog" aria-labelledby="sourceReviewTitle"><div class="dialog-head"><div><h2 id="sourceReviewTitle">Data source priorities</h2><p class="muted">Choose your preferred source for each measurement. One setting applies across your library and future imports.</p></div><button id="closeSourceReview" type="button">Close</button></div><div id="sourceReviewList" class="lh-source-review-list"></div><div id="sourceReviewStatus" role="status" aria-live="polite" class="muted"></div></dialog><dialog id="activityEditDialog" class="v122-review-dialog" aria-labelledby="editActivityTitle"><div class="dialog-head"><div><h2 id="editActivityTitle">Edit activity details</h2><p class="muted">Local corrections to names, gear and summary measurements. Raw FIT, GPX and TCX files are not changed.</p></div><button type="button" id="closeActivityEdit">Close</button></div><form id="activityEditForm"><div class="v122-edit-fields"><label>Name<input id="editRideName" maxlength="300" required></label><label>Activity type<input id="editRideSport" maxlength="80" required></label><label>Date<input id="editRideDate" type="date"></label><label>Known bike / gear<select id="editRideBikeSelect"><option value="">Choose from your library or enter a name</option></select></label><label>Bike / gear name<input id="editRideBike" maxlength="160" placeholder="e.g. Road bike"></label><label>Gear ID (optional)<input id="editRideGearId" maxlength="120"></label><label>Summary distance (km)<input id="editRideDistance" type="number" min="0" max="20000" step="any" placeholder="Not recorded"></label><label>Moving time (minutes)<input id="editRideMoving" type="number" min="0" max="1666666" step="any" placeholder="Not recorded"></label><label>Elapsed time (minutes)<input id="editRideElapsed" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Average speed (km/h)<input id="editRideAvgSpeed" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Maximum speed (km/h)<input id="editRideMaxSpeed" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Climbing (m)<input id="editRideElevation" type="number" min="0" max="1000000" step="any" placeholder="Not recorded"></label><label>Average heart rate (bpm)<input id="editRideHeartRate" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Average power (W)<input id="editRidePower" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Average cadence (rpm)<input id="editRideCadence" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Calories (kcal)<input id="editRideCalories" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Device average temperature (°C)<input id="editRideTemp" type="number" step="any" placeholder="Not recorded"></label><label>Device maximum temperature (°C)<input id="editRideMaxTemp" type="number" step="any" placeholder="Not recorded"></label><label>Weather temperature (°C)<input id="editRideWeatherTemp" type="number" step="any" placeholder="Not recorded"></label><label>Wind speed (km/h)<input id="editRideWind" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Wind gust (km/h)<input id="editRideGust" type="number" min="0" step="any" placeholder="Not recorded"></label></div><section class="v122-speed-review"><div><strong>Review speed estimates</strong><p class="muted">Calculate an average from corrected distance and moving time; inspect GPS samples, elevation changes and similar routes before accepting a possible maximum speed. Recorded telemetry is never rewritten.</p></div><button type="button" id="reviewSpeedEstimate">Analyze speeds</button><div id="speedEstimateStatus" role="status" aria-live="polite"></div><button type="button" id="useSpeedEstimate" hidden>Fill suggested speed fields</button></section><p class="muted">Summary corrections affect library statistics. They do not rewrite the GPS positions, timestamps, device telemetry, or original source files. Original values are kept for restoring.</p><div class="v122-edit-actions"><button id="restoreActivityEdit" type="button" disabled>Restore original details</button><button id="saveActivityEdit" class="primary" type="submit">Save activity</button></div><div id="activityEditStatus" class="muted" role="status" aria-live="polite"></div></form></dialog><dialog id="routeRepairDialog" class="v122-review-dialog" aria-labelledby="routeRepairTitle"><div class="dialog-head"><div><h2 id="routeRepairTitle">Experimental GPS spike repair</h2><p class="muted">Review a proposed route change before applying. No automatic route edits.</p></div><button type="button" id="closeRouteRepair">Close</button></div><p id="routeRepairStatus" role="status" aria-live="polite">Checking GPS track and timestamped samples…</p><canvas id="routeRepairCanvas" width="900" height="270" role="img" aria-label="Comparison of original GPS route in pink and proposed GPS route in green"></canvas><div class="v122-repair-legend"><span>● Original track</span><span>● Proposed track</span></div><div id="routeRepairSummary" class="muted"></div><div id="routeRepairCandidates" class="v122-repair-candidates"></div><div class="v122-edit-actions"><button id="restoreRouteRepair" type="button" hidden>Restore original GPS route</button><button id="applyRouteRepair" type="button" class="primary" disabled>Apply selected repairs</button></div><p class="muted">This conservative detector requires timestamped GPS measurements and proposes only isolated, implausibly fast excursions. Genuine out-and-back routes and larger GPS errors may require manual source-data correction. The original coordinates and telemetry are retained in your local database for restoration; source FIT files are never changed.</p></dialog><dialog id="flyoverDialog" aria-labelledby="flyoverTitle"><div class="flyover-shell"><div class="flyover-top"><div class="flyover-heading"><h2 id="flyoverTitle">3D Flyover</h2><p id="flyoverSubline">Activity replay</p></div><div id="flyoverTerrainBadge" role="status" aria-live="polite">Loading 3D scene…</div><button type="button" id="flyoverClose" aria-label="Close 3D flyover">Back to preview</button></div><div id="flyoverViewport" aria-label="Interactive 3D terrain with a recorded GPS route"></div><div class="flyover-controls"><div class="flyover-actions"><button type="button" id="flyoverPlay" disabled>Play flyover</button><button type="button" id="flyoverFollow" aria-pressed="true">Following rider</button><label>Playback speed <select id="flyoverSpeedControl" aria-label="Flyover playback speed"><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label><label>Surface <select id="flyoverSurface" aria-label="Flyover terrain surface"><option value="relief" selected>3D scenery + satellite</option><option value="satellite">Flat satellite · reference</option></select></label><label>Terrain relief <select id="flyoverRelief" aria-label="Flyover terrain relief"><option value="1">Natural · 1×</option><option value="2.6" selected>Enhanced · 2.6×</option></select></label><label>Camera <select id="flyoverCameraMode" aria-label="Flyover camera view"><option value="scenic" selected>Cinematic · aerial</option><option value="closer">Closer · rider</option></select></label></div><input id="flyoverProgress" type="range" min="0" max="1000" step="1" value="0" disabled aria-label="Scrub 3D activity replay"><div class="flyover-times"><span>Start</span><span id="flyoverPercent">0%</span><span>Finish</span></div><div class="flyover-metrics"><div><span>Distance along route</span><strong id="flyoverDistance">—</strong></div><div><span id="flyoverClockLabel">Recording time</span><strong id="flyoverClock">—</strong></div><div><span>Speed</span><strong id="flyoverSpeed">—</strong></div><div><span>Elevation</span><strong id="flyoverElevation">—</strong></div><div><span>Heart rate</span><strong id="flyoverHeart">—</strong></div><div><span>Cadence</span><strong id="flyoverCadence">—</strong></div><div><span>Power</span><strong id="flyoverPower">—</strong></div><div><span>Temperature</span><strong id="flyoverTemp">—</strong></div></div><p class="flyover-disclosure">Flyover loads MapLibre, satellite imagery, elevation tiles and optional OpenStreetMap-based 3D building tiles on demand. Providers can see your IP address and viewed map area; your activity library is not uploaded.</p><div id="flyoverStatus" role="status" aria-live="polite"></div></div></div></dialog><dialog id="welcomeDialog" aria-labelledby="welcomeTitle"><div class="welcome-icon" aria-hidden="true">✦</div><h2 id="welcomeTitle">Welcome to LibreHeatmaps</h2><p>Your own GPS heatmaps and activity history, on your computer. Get started by importing a complete Strava or Garmin account ZIP (no extraction needed) or individual FIT, GPX, or TCX tracks.</p><div class="welcome-steps"><strong>Have a Strava account?</strong><span>Strava → Settings → My Account → Download My Account → Get Started. Select the entire downloaded ZIP here when it arrives—do not extract it or select the activity files individually.</span><strong>Have a Garmin account?</strong><span>Select your complete Garmin account export ZIP as downloaded. LibreHeatmaps also reads FIT tracks stored inside its nested ZIP files.</span></div><p class="welcome-privacy">Your GPS data stays on this device. Online map backgrounds request map tiles from external providers.</p><div class="welcome-actions"><button id="welcomeLater" type="button">Explore first</button><button id="welcomeImport" type="button" class="primary">Import my GPS data</button></div></dialog><dialog id="settingsDialog"><div class="dialog-head"><div class="settings-dialog-brand"><img alt="" aria-hidden="true" height="44" src="/logo.png" width="44"/><div><h2>Settings</h2><div class="muted">Customize the map and manage locally stored activity data</div></div></div><button aria-label="Close settings" class="settings-close" id="closeSettings" title="Close settings" type="button">×</button></div><div class="settings-layout"><nav class="settings-nav" id="settingsCategories" role="tablist" aria-label="Settings sections" aria-orientation="vertical"><div class="settings-nav-caption">PREFERENCES</div><button class="settings-category" type="button" id="settingsTab-appearance" data-settings-category="appearance" role="tab" aria-controls="settingsPanel-appearance" aria-selected="true" tabindex="0"><strong>Appearance</strong><small>Map & display</small></button><button class="settings-category" type="button" id="settingsTab-imports" data-settings-category="imports" role="tab" aria-controls="settingsPanel-imports" aria-selected="false" tabindex="-1"><strong>Imports & connections</strong><small>Files, Garmin & Strava</small></button><button class="settings-category" type="button" id="settingsTab-insights" data-settings-category="insights" role="tab" aria-controls="settingsPanel-insights" aria-selected="false" tabindex="-1"><strong>Insights</strong><small>Statistics & insights</small></button><button class="settings-category" type="button" id="settingsTab-library" data-settings-category="library" role="tab" aria-controls="settingsPanel-library" aria-selected="false" tabindex="-1"><strong>Library & backups</strong><small>Local library & backups</small></button><button class="settings-category" type="button" id="settingsTab-updates" data-settings-category="updates" role="tab" aria-controls="settingsPanel-updates" aria-selected="false" tabindex="-1"><strong>Updates</strong><small>Software updates</small></button><div class="lh-about-rail-separator" aria-hidden="true"></div><button class="settings-category lh-about-tab" type="button" id="settingsTab-about" data-settings-category="about" role="tab" aria-controls="settingsPanel-about" aria-selected="false" tabindex="-1"><strong>About LibreHeatmaps</strong><small>Our story & values</small></button></nav><div class="settings-panels" id="settingsPanels"><div class="settings-panel" id="settingsPanel-appearance" role="tabpanel" aria-labelledby="settingsTab-appearance" data-settings-panel="appearance"><div class="settings-panel-head"><p class="settings-kicker">Map & display</p><h2>Appearance</h2><p>Choose units, map backgrounds and heatmap colors</p></div><section class="settings-section"><h2>Appearance</h2><div class="field"><label for="settingsActivityFocus">Activity focus</label><select id="settingsActivityFocus"><option value="cycling">Cycling · default</option><option value="foot">Running &amp; walking</option><option value="all">All GPS activities</option></select><small>Switch between cycling, running/walking and all activities. This changes visible data and terminology, never original files. Also available in the sidebar.</small></div><div class="field"><label for="settingsUnits">Display units</label><select id="settingsUnits"><option value="mi">Miles, mph, feet and °F</option><option value="km">Kilometers, km/h, meters and °C</option></select></div><div class="field"><label for="palette">Heat color scale</label><select id="palette"><option value="classic">Purple → red → orange → white</option><option value="ember">Ember · red → orange → gold</option><option value="violet">Violet · purple → magenta → white</option><option value="ocean">Ocean · blue → cyan → white</option><option value="forest">Forest · teal → lime → yellow</option></select><div aria-label="Selected heat scale preview" class="palette-preview" id="palettePreview" role="img"></div><div class="palette-ends"><span>Less traveled</span><span>More traveled</span></div></div><div class="field"><label for="defaultMap">Default map background</label><select id="defaultMap"><option value="dark">Dark</option><option value="light">Light</option><option value="satellite">Satellite</option></select></div><p class="muted settings-note">Changes can be previewed immediately and saved to your local data folder. Close without saving to discard them. Online map tiles can be disabled in Map view at any time.</p><button id="resetAppearance">Restore appearance defaults</button></section></div><div class="settings-panel" id="settingsPanel-imports" role="tabpanel" aria-labelledby="settingsTab-imports" data-settings-panel="imports" hidden><div class="settings-panel-head"><p class="settings-kicker">Files & connected accounts</p><h2>Imports & connections</h2><p>Automatic file imports, Garmin and Strava GPX</p></div><section class="settings-section" id="fileImportSettings"><h2>File imports</h2><p class="muted settings-note">Use the top-left Import button or drag-and-drop for manual files. Automatic imports and account connections are optional.</p><div class="settings-watch"><h3>Your automatic import folder</h3><p class="muted settings-note">Choose any existing local or network folder. New FIT, GPX, TCX, KML, KMZ, GeoJSON, coordinate CSV and recognized .gps files import on startup and about every 15 seconds while open. Nothing is moved or deleted; subfolders are not scanned. Leave blank to disable.</p><label for="watchFolder">Watched activity folder</label><input autocomplete="off" id="watchFolder" placeholder="Leave blank to turn automatic import off" spellcheck="false" type="text"/><div class="settings-actions"><div><small id="watchStatus" role="status">Automatic import is off.</small></div><button id="watchBrowse" type="button">Choose folder…</button><button id="watchRescan" type="button">Scan now</button></div></div><div class="settings-watch garmin-cloud-panel"><h3>Garmin wireless activity sync</h3><p class="muted settings-note">Wirelessly import original FIT recordings through Garmin Connect using your Personal API key. Checks run at startup, on your chosen timer, or with Sync now. If you select a watched folder, downloaded originals can also be saved there. Garmin Connect—not your PC—receives the Edge's Wi-Fi uploads.</p><p class="muted settings-note"><a href="https://connect.garmin.com/" rel="noopener noreferrer" target="_blank">Open Garmin Connect to create a Personal API key</a> · <a href="https://developer.garmin.com/gc-developer-program/personal/personal-faq/" rel="noopener noreferrer" target="_blank">Garmin's setup instructions</a></p><label for="garminPersonalKey">Personal API key (only needed when connecting or replacing it)</label><input autocomplete="new-password" id="garminPersonalKey" placeholder="Paste your personal Garmin API key" spellcheck="false" type="password"/><div class="settings-actions"><div><small aria-live="polite" id="garminPersonalStatus" role="status">Wireless sync is not connected.</small></div><button id="garminPersonalConnect" type="button">Connect Garmin</button><button id="garminPersonalSync" type="button">Sync now</button><button id="garminPersonalDisconnect" type="button">Disconnect</button></div><div class="settings-actions"><div><strong>Import complete Garmin history</strong><small>For older rides beyond your chosen recent-activity limit. Reviews 50 activities per batch, waits between batches, and resumes after restarting LibreHeatmaps. Original recordings and saved settings are preserved.</small><small id="garminHistoryStatus" role="status" aria-live="polite">Not started</small></div><button id="garminHistoryStart" type="button">Import full history</button><button id="garminHistoryPause" type="button" disabled>Pause</button></div><div class="settings-actions"><div><strong>Automatic Garmin checks</strong><small>Pause scheduled checks without disconnecting your account or deleting activities. Manual Sync now remains available. Pausing also suspends automatic full-history progress until re-enabled.</small></div><label class="anomaly-setting"><input id="garminAutoSyncEnabled" type="checkbox" checked/><span>Enabled</span></label></div><div class="field"><label for="garminSyncPreset">Automatic Garmin sync interval</label><select id="garminSyncPreset"><option value="15">Every 15 minutes</option><option value="30">Every 30 minutes</option><option selected="" value="60">Every hour · default</option><option value="120">Every 2 hours</option><option value="240">Every 4 hours</option><option value="custom">Custom interval…</option></select><label for="garminSyncCustom" hidden="" id="garminSyncCustomLabel">Custom interval (minutes, 15–1440)</label><input hidden="" id="garminSyncCustom" max="1440" min="15" step="1" type="number" value="60"/><small>Checks on startup, at this interval, and on demand. Save settings to apply.</small></div><div class="field"><label for="garminRecentCount">Recent Garmin activities to check (1–100)</label><input id="garminRecentCount" type="number" min="1" max="100" step="1" value="25" inputmode="numeric"/><small>Default 25, maximum 100 per scheduled recent check. Garmin may return fewer than requested. This does not scan your full account; use Import full history below for older recordings. Continuous history import resumes after restarts.</small></div><p class="muted settings-note">Requires Garmin Connect and internet access. Disconnect deletes the local key; revoke it in Garmin Connect to invalidate it remotely.</p></div><div class="garmin-usb-panel"><strong>Garmin via USB</strong><p class="muted">Connect your Edge using a USB data cable. Find saved FIT rides, copy them into your local archive, and import—without Garmin Connect or Strava.</p><button id="garminScan" type="button">Find connected Garmin</button><div hidden="" id="garminUsbFound"><label for="garminUsbDevice">Connected device</label><select id="garminUsbDevice"></select><button class="primary full" id="garminUsbImport" type="button">Copy &amp; import FIT rides</button></div><button id="garminOpenArchive" type="button">Open local FIT archive</button><div aria-live="polite" class="muted" id="garminUsbStatus" role="status">USB mass-storage Garmin devices only. Recordings on the device are never deleted.</div></div><div class="settings-watch strava-sync-panel" id="stravaSettings"><h3>Strava GPX sync · no developer API</h3><p class="muted settings-note">Import a Strava history ZIP once, then check the latest 25 activities by default (configurable from 1 to 50) for missing GPX routes. Automatic checks require a separate one-time browser sign-in. This is unofficial website automation, prohibited by Strava's terms and subject to interruption; use only if you accept that limitation.</p><label class="toggle" for="stravaTerms"><input id="stravaTerms" type="checkbox"/> I understand this uses an unofficial Strava website workflow and may be restricted by Strava's terms.</label><div class="settings-actions"><div><strong>Experimental automatic GPX sync · separate sign-in</strong><small>Sign in through the dedicated browser profile. Your existing browser cookies and passwords are not copied.</small><small>The session survives application updates while valid. Reconnect if Strava expires it.</small><small id="stravaBrowserStatus" role="status">Disconnected. Automated sync requires a separate one-time sign-in.</small></div><button id="stravaBrowserConnect" type="button">Sign in for auto-sync</button><button id="stravaBrowserSync" type="button">Sync now</button><button id="stravaBrowserDisconnect" type="button">Disconnect &amp; delete session</button></div><div class="settings-actions"><div><strong>Automatic Strava checks</strong><small>Pause scheduled checks without disconnecting your account or deleting activities. Manual Sync now remains available.</small></div><label class="anomaly-setting"><input id="stravaAutoSyncEnabled" type="checkbox" checked/><span>Enabled</span></label></div><div class="field"><label for="stravaSyncPreset">Automatic Strava GPX sync interval</label><select id="stravaSyncPreset"><option value="15">Every 15 minutes</option><option value="30">Every 30 minutes</option><option value="60" selected>Every hour · default</option><option value="120">Every 2 hours</option><option value="240">Every 4 hours</option><option value="custom">Custom interval…</option></select><label id="stravaSyncCustomLabel" for="stravaSyncCustom" hidden>Custom interval (minutes, 15–1440)</label><input id="stravaSyncCustom" type="number" min="15" max="1440" step="1" value="60" hidden/><small>Checks on startup, at this interval, and on demand. The newest 25 rides are checked by default; choose 1–50 below. Save settings to apply.</small></div><div class="field"><label for="stravaRecentCount">Recent Strava rides to check (1–50)</label><input id="stravaRecentCount" type="number" min="1" max="50" step="1" value="25" inputmode="numeric"/><small>Default 25. Only missing rides are downloaded; this does not change your saved history.</small></div><p class="muted settings-note">Disconnect deletes the local browser session, not your imported activities. Official Strava OAuth/API access is not part of this connection.</p></div></section></div><div class="settings-panel" id="settingsPanel-insights" role="tabpanel" aria-labelledby="settingsTab-insights" data-settings-panel="insights" hidden><div class="settings-panel-head"><p class="settings-kicker">Statistics & insights</p><h2>Insights</h2><p>Speed filtering and recorded activity measurements</p></div><section class="settings-section"><h2>Statistics &amp; data quality</h2><div class="settings-actions"><div><strong>Custom cycling speed filter</strong><small>Exclude unusually fast rides from speed charts using your chosen limit. Default: 50 mph (80.5 km/h). Routes and ride totals stay unchanged.</small></div><label class="anomaly-setting"><input id="filterSpeedAnomalies" type="checkbox"/><span>Enable filter</span></label></div><div class="field"><label for="speedThreshold">Maximum cycling speed</label><div class="speed-threshold-control"><input aria-describedby="speedThresholdUnit speedThresholdHint" id="speedThreshold" inputmode="decimal" max="200" min="5" step="0.1" type="number" value="50"/><span class="speed-threshold-suffix" id="speedThresholdUnit">mph</span></div><small id="speedThresholdHint">Only affects speed statistics when enabled; units follow your display preference.</small></div><div class="settings-actions smart-filter-row"><div><strong>Experimental · Detect unusual speeds</strong><small>Find exceptional speed outliers compared with similar rides. Works best with 12+ activities; review genuine fast rides before excluding them.</small></div><label class="anomaly-setting"><input id="filterSpeedSmart" type="checkbox"/><span>Enable anomaly filter</span></label></div><p class="muted settings-note" id="anomalyStatus">Both filters are optional and off by default. Your original activities, routes and non-speed totals are never changed.</p><div class="settings-actions"><div><strong>Review flagged rides</strong><small>Review flagged rides and approve genuine performances.</small><small aria-live="polite" class="anomaly-review-count" id="anomalyReviewCount" role="status">Checking saved filters…</small></div><button id="openSpeedReview" type="button">Review anomalies</button></div></section><section class="settings-section"><h2>Garmin &amp; advanced activity data</h2><div class="settings-actions"><div><strong>Show advanced activity insights</strong><small>Show available cadence, power, heart-rate, calories and weather measurements in Statistics and activity previews. Reimporting source FIT/ZIP files can enrich older rides.</small></div><label class="anomaly-setting"><input id="advancedData" type="checkbox"/><span>Enable advanced insights</span></label></div><p class="muted settings-note">Available values come from imported files. Missing values are not estimated.</p></section></div><div class="settings-panel" id="settingsPanel-library" role="tabpanel" aria-labelledby="settingsTab-library" data-settings-panel="library" hidden><div class="settings-panel-head"><p class="settings-kicker">Local library & backups</p><h2>Library & backups</h2><p>Storage, duplicates, backup and restore</p></div><section class="settings-section"><h2>Local data &amp; cache</h2><p class="muted settings-note">Your SQLite activity library stays local. Original source files are not modified by these tools.</p><div class="settings-actions"><div><strong>Refresh rendered map data</strong><small>Discard temporary map calculations and reload the current view. Imported activities remain untouched.</small></div><button id="clearViewCache">Refresh map cache</button></div><section class="v121-duplicates"><h3>Review possible duplicate recordings</h3><p class="muted settings-note">Run an optional, strict comparison of previously imported activities. Nothing is removed automatically. For combined Garmin/Strava recordings, your library-wide source rules decide which source supplies each available field. For separate strict duplicate pairs, you can still archive and restore either recording. Original FIT/GPX files are never deleted.</p><div class="settings-actions lh-source-settings-entry"><div><strong>Choose Garmin, Strava or file measurements</strong><small>Set library-wide preferences for distance, time, elevation, sensors and route data. Configure once; apply to every matching activity.</small></div><button type="button" id="openLibrarySources">Review data sources</button></div><div class="settings-actions"><div><strong>Find existing duplicates</strong><small>This scan runs only when requested and does not change map loading or your data.</small></div><button id="scanDuplicates" type="button">Scan library</button></div><div aria-live="polite" class="muted" id="duplicateStatus" role="status"></div><div class="v121-duplicate-list" id="duplicatePairs"></div><div class="v121-duplicate-list" id="duplicateArchive"></div></section><details class="settings-subdetails settings-danger"><summary>Delete activity data</summary><div class="settings-actions danger-block"><div><strong>Delete all imported activities</strong><small>Delete only LibreHeatmaps activity records, statistics and import history. Original FIT/GPX files, watched folders, saved account sessions and settings are retained. Connected accounts may reimport missing rides.</small></div><button class="danger" id="clearActivities">Delete local activity data</button></div></details><details class="settings-subdetails settings-storage"><summary>Local data location</summary><div class="local-storage"><strong>Local data location</strong><div class="path-label">Data folder</div><code id="dataFolder">Loading…</code><div class="path-label">SQLite database</div><code id="dataFile">Loading…</code><div class="settings-actions"><div><strong>Open local data folder</strong><small>View your database and diagnostic log in your file manager. Your original exports are never moved or deleted by this control.</small></div><button id="openDataFolder">Open folder</button></div></div></details></section><section class="settings-section"><h2>Portable library</h2><p class="muted settings-note">Library backups contain the original GPS locations and telemetry. Keep backups and exported routes private unless you intend to share those locations.</p><div class="settings-actions"><div><strong>Portable library backup</strong><small>Download a self-contained ZIP of the local SQLite library and settings. Original downloaded FIT/GPX/Strava ZIP files are not included.</small></div><button id="backupLibrary" type="button">Download backup ZIP</button></div><div class="settings-actions"><div><strong>Verify a downloaded backup</strong><small>Check ZIP integrity, database health, and activity count without changing your library. Verify the saved file before clearing activities.</small></div><button id="verifyLibrary" type="button">Verify backup ZIP</button><input accept=".zip" hidden="" id="verifyLibraryFile" type="file"/></div><div class="settings-actions"><div><strong>Restore a library</strong><small>Replace the current local library with a verified LibreHeatmaps backup. Create a backup first; this operation requires confirmation.</small></div><button id="restoreLibrary" type="button">Restore from ZIP</button><input accept=".zip" hidden="" id="restoreLibraryFile" type="file"/></div><div class="muted" id="libraryStatus" role="status"></div></section></div><div class="settings-panel" id="settingsPanel-updates" role="tabpanel" aria-labelledby="settingsTab-updates" data-settings-panel="updates" hidden><div class="settings-panel-head"><p class="settings-kicker">Software updates</p><h2>Updates</h2><p>Check and install verified LibreHeatmaps releases</p></div><section class="settings-section"><h2>Software update</h2><p class="muted settings-note">Current version: <strong id="installedVersion">1.3.3</strong>. LibreHeatmaps checks GitHub in the background after opening and periodically while active. Settings also offers a manual refresh. Only release metadata is requested; activity data stays local. Downloads are SHA-256 verified before installation.</p><div class="settings-actions"><div><strong>Available releases</strong><small>New versions are checked automatically in the background. Refresh manually at any time. Your GPS data is never sent to GitHub.</small></div><button id="checkUpdate">Check for updates</button></div><div class="settings-actions"><div><strong id="updateInstallHeading">Install a verified release</strong><small id="updateInstallHelp">Previous app files are saved together in a dated ZIP inside LibreHeatmaps-backups. Imported activities stay untouched. Restart after updating.</small></div><button disabled="" id="installUpdate">Install update</button></div><div aria-live="polite" class="settings-status" id="updateStatus" role="status"></div><a hidden="" href="https://github.com/Gubna-Tech" id="releaseLink" rel="noreferrer noopener" target="_blank">View release on GitHub</a></section></div><div class="settings-panel" id="settingsPanel-about" role="tabpanel" aria-labelledby="settingsTab-about" data-settings-panel="about" hidden>
  <div class="settings-panel-head"><p class="settings-kicker">OUR STORY</p><h2>About LibreHeatmaps</h2><p>Built for cyclists. Open to every adventure.</p></div>
  <div class="lh-about-hero"><span class="lh-about-edition">LIBREHEATMAPS · OPEN SOURCE</span><h3>Your routes. Your history. Your perspective.</h3><p>Free, open-source GPS heatmaps. Your data stays local. Your history stays yours.</p></div>
  <section class="settings-section lh-about-story"><h3>Created by Gubna</h3><p>LibreHeatmaps was created by Gubna to make exploring a lifetime of GPS adventures accessible without giving up ownership of the data behind them. Cycling is our passion, but everyone who records a route should be able to explore it.</p><p>The app is developed in collaboration with <a href="https://trailsidecycles.com/" target="_blank" rel="noopener noreferrer">Trailside Cycles</a>. That partnership reflects our love of bikes, local cycling communities, and the stories behind every ride.</p></section>
@@ -9237,7 +9187,7 @@ const dimensions = () => [map.clientWidth,map.clientHeight];
 const viewport = () => {const [w,h]=dimensions(),p=px(state.lat,state.lon);return {left:p[0]-w/2,top:p[1]-h/2,w,h}};
 function fitBounds(b,tight=true){if(!b||b.some(x=>x===null))return;const [w,h]=dimensions();if(w<100||h<100){requestAnimationFrame(()=>fitBounds(b,tight));return;}const a=px(b[1],b[0],0),c=px(b[3],b[2],0);const dx=Math.max(1,Math.abs(c[0]-a[0])),dy=Math.max(1,Math.abs(a[1]-c[1]));const zoom=clamp(Math.floor(Math.log2(Math.min(w*.90/dx,h*.90/dy)))+(tight?2:0),tight?12:1,17);state.z=zoom;const center=geo((a[0]+c[0])/2,(a[1]+c[1])/2,0);state.lat=center[0];state.lon=center[1];updateMap(true)}
 function tileUrl(z,x,y){if(state.mode==='satellite')return `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`;return `https://tile.openstreetmap.org/${z}/${x}/${y}.png`}
-function bikeLayerStatus(message,error=false){const el=$('bikeLayerStatus');if(el.textContent!==message)el.textContent=message;el.classList.toggle('is-error',error)} 
+function bikeLayerStatus(message,error=false){const el=$('bikeLayerStatus');if(el.textContent!==message)el.textContent=message;el.classList.toggle('is-error',error)}
 function updateBikeControls(){
  const active=state.bikeRoutes;
  $('bikeLayerControls').hidden=!active;
@@ -9256,9 +9206,8 @@ function bikeTileMap(){
  drawBikeOverview();
 }
 function bikeSourceZoom(v){
- 
- 
- 
+
+
  if(state.z>=14)return state.z;
  const source=state.z+1,scale=2;
  const columns=Math.floor((v.left+v.w)*scale/256)-Math.floor(v.left*scale/256)+1;
@@ -9472,7 +9421,6 @@ $('activityFocus').addEventListener('change',async()=>{
 $('bikeRoutes').addEventListener('change',()=>{state.bikeRoutes=$('bikeRoutes').checked;tileMap();updatePrivacy();savePreferences()});
 
 
-
 $('bikeTintColor').addEventListener('input',()=>{state.bikeTintColor=$('bikeTintColor').value.toLowerCase();updateBikeControls();savePreferences()});
 $('onlineTiles').addEventListener('change',()=>{state.online=$('onlineTiles').checked;if($('ridePreviewDialog').open&&previewRide)drawRidePreview(previewRide);state.tileNodes.clear();tiles.replaceChildren();updatePrivacy();tileMap();queueRender();savePreferences()});
 updatePrivacy();
@@ -9578,7 +9526,7 @@ for(const b of document.querySelectorAll('[data-analytics-category]'))b.addEvent
 $('analyticsReset').onclick=()=>{analyticsPrefs={...ANALYTICS_DEFAULTS,styles:{}};analyticsSavePrefs();renderAnalytics(currentInsights?.analytics)};
 let analyticsResizeTimer=null;window.addEventListener('resize',()=>{if(currentInsights&&$('statsDialog').open&&!$('statsAnalytics').hidden){clearTimeout(analyticsResizeTimer);analyticsResizeTimer=setTimeout(()=>renderAnalytics(currentInsights.analytics),160)}});
 
- 
+
 const lhRecordPreview=document.createElement('aside');lhRecordPreview.className='lh-record-hover';lhRecordPreview.id='lhRecordPreview';lhRecordPreview.hidden=true;lhRecordPreview.setAttribute('role','tooltip');
 const lhRecordPreviewTitle=document.createElement('strong'),lhRecordPreviewMeta=document.createElement('small'),lhRecordPreviewCanvas=document.createElement('canvas'),lhRecordPreviewNote=document.createElement('div');lhRecordPreviewNote.className='lh-record-hover-status';
 const lhRecordPreviewMap=document.createElement('div');lhRecordPreviewMap.className='lh-mini-map lh-record-hover-map';
@@ -9589,8 +9537,8 @@ lhRecordPreviewMap.append(lhRecordTiles,lhRecordPreviewCanvas,lhRecordTileCredit
 lhRecordPreview.append(lhRecordPreviewTitle,lhRecordPreviewMeta,lhRecordPreviewMap,lhRecord3D,lhRecordPreviewNote);$('statsDialog').append(lhRecordPreview);
 let lhRecordPreviewTimer=0,lhRecordPreviewSerial=0,lhRecordPreviewTarget=null;const lhRecordPreviewCache=new Map();
 function lhRecordPreviewHide(){clearTimeout(lhRecordPreviewTimer);++lhRecordPreviewSerial;lhRecordPreview.hidden=true;lhRecordPreviewTarget=null;lhRecord3D.hidden=true}
- 
- 
+
+
 function lhDrawLocalRouteMap(container,rawPoints,selectedPoint=null,options={}){
  const canvas=container.querySelector('canvas'),ctx=canvas?.getContext('2d'),tileLayer=container.querySelector('.lh-mini-tiles');
  if(!canvas||!ctx||!tileLayer)return;
@@ -9608,7 +9556,7 @@ function lhDrawLocalRouteMap(container,rawPoints,selectedPoint=null,options={}){
  container.classList.toggle('lh-mini-map-online',online);
  container.querySelector('.lh-map-credit')?.classList.toggle('hidden',!online);
  if(good.length<2){tileLayer.replaceChildren();tileLayer.dataset.view='';ctx.fillStyle='#35556B';ctx.font='12px system-ui';ctx.textAlign='center';ctx.fillText('No GPS geometry for this record',w/2,h/2);return}
- 
+
  const centerLon=good[0].lon;
  for(const p of good)p.lon=centerLon+((p.lon-centerLon+540)%360-180);
  const merc=(lat,lon,z)=>{const t=Math.max(-85.0511,Math.min(85.0511,lat))*Math.PI/180,scale=256*(2**z);return [(lon+180)/360*scale,(1-Math.log(Math.tan(t)+1/Math.cos(t))/Math.PI)/2*scale]};
@@ -9627,7 +9575,7 @@ function lhDrawLocalRouteMap(container,rawPoints,selectedPoint=null,options={}){
  if(follow){
   zoom=Math.max(12,Math.min(17,zoom+3+(Number(options.zoomOffset)||0)));
   const lon=centerLon+((Number(selectedPoint.lon)-centerLon+540)%360-180),[cx,cy]=merc(Number(selectedPoint.lat),lon,zoom);
- 
+
   left=Math.round((cx-w/2)/16)*16;top=Math.round((cy-h/2)/16)*16;
  }
  const miniStyle=state.mode==='satellite'?'satellite':state.mode==='light'?'light':'dark';
@@ -9650,7 +9598,7 @@ function lhDrawLocalRouteMap(container,rawPoints,selectedPoint=null,options={}){
  for(const p of route){if(!p){last=false;continue}const [x,y]=xy(p);if(last)ctx.lineTo(x,y);else ctx.moveTo(x,y);last=true}
  ctx.lineCap='round';ctx.lineJoin='round';ctx.strokeStyle='#092B49';ctx.lineWidth=5.4;ctx.stroke();ctx.strokeStyle='#F4D35E';ctx.lineWidth=2.8;ctx.stroke();
  if(options.progress!==undefined){
- 
+
   const fraction=Math.max(0,Math.min(1,Number(options.progress)||0));
   const cutoff=fraction*(route.length-1);ctx.beginPath();let drawing=false;
   for(let i=0;i<route.length&&i<=Math.ceil(cutoff);i++){
@@ -9821,7 +9769,7 @@ function renderAdvanced(data){
   const range=hi-lo;hi+=range*.07;if(lo<0)lo-=range*.07;
   const pointY=v=>top+(hi-v)/(hi-lo)*plotH,baseY=pointY(0),svg=analyticsSVG('svg',{viewBox:`0 0 ${viewW} ${viewH}`,width:'100%',height:'auto',role:'img','aria-label':title+', '+recent.length+' months of recorded data'});
   for(let i=0;i<=4;i++){
-   const val=lo+(hi-lo)*i,y=pointY(val);analyticsSVG('line',{x1:left,y1:y,x2:viewW-right,y2:y,stroke:'#9AB2C3','stroke-opacity':'.48','stroke-dasharray':'3 5'},svg);
+   const val=lo+(hi-lo)*i/4,y=pointY(val);analyticsSVG('line',{x1:left,y1:y,x2:viewW-right,y2:y,stroke:'#9AB2C3','stroke-opacity':'.48','stroke-dasharray':'3 5'},svg);
    const text=analyticsSVG('text',{x:left-9,y:y+4,'text-anchor':'end','font-size':11,fill:'#D7E3E6'},svg);text.textContent=Number(val.toFixed(Math.abs(val)<10?1:0)).toLocaleString();
   }
   analyticsSVG('line',{x1:left,y1:baseY,x2:viewW-right,y2:baseY,stroke:'#AFC3CF','stroke-opacity':'.9'},svg);
@@ -9950,7 +9898,7 @@ $('telemetryCanvas').addEventListener('pointermove',telemetryPointer);$('telemet
 function updateSpeedReviewTab(info){
  const active=!!(info.filter_speed_anomalies||info.filter_speed_smart),tab=$('tabReview');tab.hidden=false;
  $('reviewNavCount').textContent=info.excluded_speed_activities+' excluded in selection';
- 
+
 }
 async function loadSpeedReview(){
  if(!$('statsDialog').open||$('statsReview').hidden)return;
@@ -10525,9 +10473,8 @@ $('stravaBrowserSync').onclick=async()=>{const button=$('stravaBrowserSync');but
 $('stravaBrowserDisconnect').onclick=async()=>{
  if(!confirm('Disconnect Strava and delete the isolated local browser sign-in session? Imported rides will remain in LibreHeatmaps.'))return;
  try{await protectedAction('/api/strava-browser/disconnect');
- 
- 
- 
+
+
   await refreshStravaBrowserStatus()
  }catch(e){$('stravaBrowserStatus').textContent=e.message}
 };
@@ -10820,9 +10767,8 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkForUp
 let lastCompletedJobSerial=0;
 let garminHomeActive=false,garminHomeRefreshing=false,garminHomeLastBatch=0,garminHomeLastImported=0,garminRecentHomeActive=false;
 async function showGarminHomeProgress(job){
- 
- 
- 
+
+
  const h=(await getJson('/api/garmin-personal/status')).history||{};
  const running=job.status==='running'&&job.source==='garmin_history'&&!!h.active;
  const banner=$('garminHomeProgress');
@@ -10838,7 +10784,7 @@ async function showGarminHomeProgress(job){
  }
  const count=Math.max(0,Number(h.imported)||0),reviewed=Math.max(0,Number(h.reviewed)||0);
  const batchSize=Math.max(1,Number(h.map_batch_size)||50),batches=Math.floor(count/batchSize);
- if(count<garminHomeLastImported)garminHomeLastBatch=0;  
+ if(count<garminHomeLastImported)garminHomeLastBatch=0;
  garminHomeLastImported=count;
  garminHomeActive=true;banner.hidden=false;$('importStatus').hidden=true;
  const detail=reviewed.toLocaleString()+' checked · '+count.toLocaleString()+' new rides imported';
@@ -10849,7 +10795,7 @@ async function showGarminHomeProgress(job){
   garminHomeRefreshing=true;
   $('garminHomeHeatStatus').textContent='Refreshing heatmap with '+(batches*batchSize).toLocaleString()+' imported rides…';
   try{
-   await refreshStats(false);  
+   await refreshStats(false);
    garminHomeLastBatch=batches;
    $('garminHomeHeatStatus').textContent='Heatmap refresh requested after '+(batches*batchSize).toLocaleString()+' imported rides';
   }catch(e){$('garminHomeHeatStatus').textContent='Map refresh delayed: '+e.message}
@@ -10864,9 +10810,8 @@ function isGarminRecentJob(job){
  return job.status==='running'&&/^(Checking Garmin Connect for wireless rides|Downloading missing Garmin activity recordings|Garmin activity [0-9]+ [(])/.test(String(job.message||''));
 }
 function isGarminHistoryJob(job){
- 
- 
- 
+
+
  return job.source==='garmin_history'&&/^(Importing full Garmin account history|Scanning Garmin history|Garmin full history|Full Garmin history|Garmin history paused|Garmin activity [0-9]+ (failed|could not)|Garmin historical)/i.test(String(job.message||''));
 }
 async function checkBackgroundImports(){
@@ -11341,7 +11286,7 @@ async function openSourceReview(){
   };
  }catch(e){status.textContent='Could not load data source preferences: '+e.message}
 }
- 
+
 const lhWorkspaceRail=$('lhNavMap').closest('.terrain-rail');
 function lhMobileIntegratedOffset(){
  const brand=document.querySelector('body>header')?.getBoundingClientRect(),rail=lhWorkspaceRail.getBoundingClientRect();
@@ -11376,7 +11321,7 @@ for(const [id,name] of [['lhNavOverview','overview'],['lhNavAnalytics','analytic
 }
 $('lhNavSources').onclick=lhOpenSourceWorkspace;
 $('lhNavCalendar').onclick=lhCalendarOpen;
- 
+
 $('lhRailSettings').onclick=()=>$('openSettings').click();
 $('lhRailExit').onclick=()=>$('shutdown').click();
 const lhNavAction=(action)=>{
@@ -11461,7 +11406,6 @@ $('verifyLibrary').onclick=()=>$('verifyLibraryFile').click();$('verifyLibraryFi
 $('restoreLibrary').onclick=()=>$('restoreLibraryFile').click();$('restoreLibraryFile').onchange=async()=>{const file=$('restoreLibraryFile').files[0];if(!file)return;if(!confirm('This will replace your current local activity library and settings with '+file.name+'. Have you downloaded a current backup?'))return;$('libraryStatus').textContent='Verifying and restoring backup…';try{const res=await fetch('/api/library-restore',{method:'POST',headers:{'X-LibreHeatmaps-Token':TOKEN},body:file});const data=await res.json();if(!res.ok)throw Error(data.error||'Restore failed');$('libraryStatus').textContent='Library restored: '+data.activities+' activities. Reloading local views.';timeMachineActive=false;await refreshStats(true);if($('statsDialog').open)await refreshInsights()}catch(e){$('libraryStatus').textContent='Restore failed: '+e.message}finally{$('restoreLibraryFile').value=''}};
 
 
- 
 let lhTimeYears=[],lhTimeMonths=new Map(),lhTimeInputTimer=0,lhTimePlaying=0,lhTimeCollapsed=false;
 const lhTime=$('timeLens');
 function lhMonthLabel(m){return m?$('timeLensMonth').options[m].textContent:'all months'}
@@ -11630,8 +11574,8 @@ async function lhExplorePlace(lat,lon){
   }catch(e){if(e.name==='AbortError')return;$('placeHint').textContent='Unable to search this place: '+e.message}
 }
 $('placeRadius').addEventListener('change',()=>{if(lhPlacePosition)lhExplorePlace(lhPlacePosition.lat,lhPlacePosition.lon)});
- 
- 
+
+
 let lhPlaceTap=null;
 interactive.addEventListener('pointerdown',e=>{lhPlaceTap=e.button===0?{x:e.clientX,y:e.clientY,id:e.pointerId}:null},true);
 interactive.addEventListener('pointerup',e=>{
@@ -11645,7 +11589,7 @@ interactive.addEventListener('keydown',e=>{if(e.target!==interactive)return;
   if(e.key==='Enter'||e.key===' '){e.preventDefault();lhExplorePlace(state.lat,state.lon)}
 });
 window.addEventListener('resize',lhPlaceMarker);
- 
+
 
 const lhCommands=[
  {label:'Explore heatmap',keywords:'map explore routes',run:()=>{$('lhNavMap').click()}},
@@ -11693,7 +11637,7 @@ function elevationBuild(samples){
   point.dist=total;points.push(point);last=point;
  }
  if(points.length<3||total<10)return [];
- 
+
  for(let i=0;i<points.length;i++){
   let a=i,b=i;while(a>0&&!points[a].gap&&points[i].dist-points[a].dist<20)a--;
   while(b<points.length-1&&!points[b+1].gap&&points[b].dist-points[i].dist<20)b++;
@@ -11705,11 +11649,8 @@ function elevationBuild(samples){
  const reduced=[];for(let i=0;i<points.length;i++){if(i%stride===0||i===points.length-1||points[i].gap||points[i+1]?.gap)reduced.push(points[i])}
  return reduced;
 }
- 
- 
- 
- 
- 
+
+
 function elevationReconcilePasses(points){
  if(!points||points.length<4)return points||[];
  const lat0=points[0].lat,lon0=points[0].lon;
@@ -11781,7 +11722,7 @@ function elevationReconcilePasses(points){
  return points;
 }
 function elevationRouteYaw(points){
- 
+
  const lat=points.reduce((sum,p)=>sum+p.lat,0)/points.length,lon=points.reduce((sum,p)=>sum+p.lon,0)/points.length;
  const xScale=111320*Math.cos(lat*Math.PI/180);
  let xx=0,yy=0,xy=0;
@@ -11793,7 +11734,7 @@ function elevationGradeColor(grade){
  if(grade===null||!Number.isFinite(grade))return '#B9C1BB';
  if(grade<=-3)return '#628EA7';if(grade<-.75)return '#8DAAB6';if(grade<=1)return '#F3DB92';if(grade<5)return '#DCA04B';return '#B85C42';
 }
- 
+
 function elevationAltitudeColor(value,min,max){
  const t=Math.max(0,Math.min(1,(value-min)/Math.max(.001,max-min)));
  const stops=[[59,153,194],[104,193,181],[244,211,94],[233,149,67]];
@@ -11828,7 +11769,7 @@ $('elevationGeoFollow').addEventListener('click',()=>{lhElevationGeoFollow=true;
 $('elevationGeoOverview').addEventListener('click',()=>{lhElevationGeoFollow=false;lhElevationGeoZoom=0;lhElevationGeoButtons();lhElevationMapRefresh(true)});
 $('elevationGeoPlus').addEventListener('click',()=>{lhElevationGeoZoom=Math.min(5,lhElevationGeoZoom+1);lhElevationGeoButtons();lhElevationMapRefresh(true)});
 $('elevationGeoMinus').addEventListener('click',()=>{lhElevationGeoZoom=Math.max(-5,lhElevationGeoZoom-1);lhElevationGeoButtons();lhElevationMapRefresh(true)});
- 
+
 $('elevationMapReference').addEventListener('wheel',event=>{
  if(!$('elevationDialog').open||!elevationTrace.length)return;
  event.preventDefault();event.stopPropagation();
@@ -11836,7 +11777,7 @@ $('elevationMapReference').addEventListener('wheel',event=>{
  lhElevationGeoZoom=Math.max(-5,Math.min(5,lhElevationGeoZoom+delta));
  lhElevationMapRefresh(true);
 },{passive:false});
- 
+
 $('elevationMapReference').addEventListener('click',event=>{
  const layer=event.currentTarget,view=layer._lhRouteProjection;
  if(!view||!elevationTrace.length)return;
@@ -11870,7 +11811,7 @@ function elevationDrawing(){
   const x=coords[i][0]/scaleBase,y=coords[i][1]/scaleBase;
   const u=x*Math.cos(ang)-y*Math.sin(ang),depth=x*Math.sin(ang)+y*Math.cos(ang);
   const floor=depth*Math.sin(tilt)*.73+.40;
- 
+
   const z=.085+((p.displayAlt??p.alt)-mn)/Math.max(30,mx-mn)*.29*elevationStretch;
   return {u,depth,ground:floor,peak:floor-z*Math.cos(tilt)};
  });
@@ -11879,26 +11820,26 @@ function elevationDrawing(){
  const factor=Math.min((w-116)/Math.max(.1,maxX-minX),(h-128)/Math.max(.1,maxY-minY))*elevationZoom;
  const centerX=(minX+maxX)/2,centerY=(minY+maxY)/2;
  const X=v=>w/2+(v-centerX)*factor+elevationPanX,Y=v=>h/2+(v-centerY)*factor+elevationPanY;
- 
+
  const order=[];for(let i=1;i<points.length;i++)if(!points[i].gap)order.push(i);
  order.sort((a,b)=>(projected[b].depth+projected[b-1].depth)-(projected[a].depth+projected[a-1].depth));
  const colorAt=i=>elevationColor==='grade'?elevationGradeColor(points[i].grade):elevationAltitudeColor(points[i].displayAlt??points[i].alt,mn,mx);
- 
+
  for(const i of order){const a=projected[i-1],b=projected[i];
   ctx.fillStyle=colorAt(i);ctx.globalAlpha=.30;
   ctx.beginPath();ctx.moveTo(X(a.u),Y(a.peak));ctx.lineTo(X(b.u),Y(b.peak));ctx.lineTo(X(b.u),Y(b.ground));ctx.lineTo(X(a.u),Y(a.ground));ctx.closePath();ctx.fill();
  }
  ctx.globalAlpha=1;
- 
+
  const ribStep=Math.max(14,Math.round(points.length/24));ctx.strokeStyle='#B6D0D4';ctx.lineWidth=1;ctx.globalAlpha=.23;
  for(let i=0;i<points.length;i+=ribStep){const p=projected[i];if(points[i].gap)continue;ctx.beginPath();ctx.moveTo(X(p.u),Y(p.peak));ctx.lineTo(X(p.u),Y(p.ground));ctx.stroke()}
  ctx.globalAlpha=1;
- 
+
  ctx.lineJoin='round';ctx.lineCap='round';
  ctx.beginPath();for(let i=0;i<projected.length;i++){const p=projected[i];if(i===0||points[i].gap)ctx.moveTo(X(p.u),Y(p.peak));else ctx.lineTo(X(p.u),Y(p.peak))}
  ctx.lineWidth=7;ctx.strokeStyle='#08243C';ctx.globalAlpha=.92;ctx.stroke();ctx.globalAlpha=1;
  for(let i=1;i<projected.length;i++){if(points[i].gap)continue;const a=projected[i-1],b=projected[i];ctx.beginPath();ctx.moveTo(X(a.u),Y(a.peak));ctx.lineTo(X(b.u),Y(b.peak));ctx.lineWidth=3.8;ctx.strokeStyle=colorAt(i);ctx.stroke()}
- 
+
  const idx=Math.max(0,Math.min(points.length-1,elevationSelected));
  let selected=projected[idx];
  if(elevationPlaybackDistance!==null && points.length>1){
@@ -11911,7 +11852,7 @@ function elevationDrawing(){
   if(opened)ctx.lineTo(X(selected.u),Y(selected.peak));
   ctx.strokeStyle='#FFF6DB';ctx.lineWidth=5.5;ctx.globalAlpha=.92;ctx.stroke();ctx.globalAlpha=1;
  }
- 
+
  if(selected){const xx=X(selected.u),yy=Y(selected.peak),ground=Y(selected.ground);
   ctx.save();ctx.strokeStyle='#FFF5D7';ctx.globalAlpha=.52;ctx.lineWidth=1.7;ctx.setLineDash([5,5]);ctx.beginPath();ctx.moveTo(xx,yy+10);ctx.lineTo(xx,ground);ctx.stroke();ctx.restore();
   ctx.beginPath();ctx.arc(xx,yy,12,0,Math.PI*2);ctx.fillStyle='#0D3B66';ctx.fill();ctx.lineWidth=3;ctx.strokeStyle='#FFF8E1';ctx.stroke();
@@ -11921,7 +11862,7 @@ function elevationDrawing(){
   ctx.fillStyle='#FAF0CA';ctx.strokeStyle='#F4D35E';ctx.lineWidth=1.4;ctx.beginPath();ctx.roundRect(bx,by,bw,bh,7);ctx.fill();ctx.stroke();
   ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillStyle='#0D3B66';ctx.fillText(label,bx+bw/2,by+bh/2);ctx.textBaseline='alphabetic';
  }
- 
+
  const endpointStart={x:X(projected[0].u),y:Y(projected[0].peak)},endpointFinish={x:X(projected.at(-1).u),y:Y(projected.at(-1).peak)};
  const labelW=68,labelH=23,clampX=x=>Math.max(8,Math.min(w-labelW-8,x)),clampY=y=>Math.max(8,Math.min(h-labelH-8,y));
  const startBox={x:clampX(endpointStart.x-labelW-16),y:clampY(endpointStart.y-32),w:labelW,h:labelH};
@@ -11980,7 +11921,7 @@ function elevationStopPlayback(){elevationPlaying=false;if(elevationFrame)cancel
 function elevationPlaybackStep(ts){if(!elevationPlaying||!$('elevationDialog').open||document.hidden||!elevationTrace.length){elevationStopPlayback();return}
  if(!elevationReplayLast)elevationReplayLast=ts;
  const delta=Math.min(.15,Math.max(0,(ts-elevationReplayLast)/1000));elevationReplayLast=ts;
- 
+
  elevationReplayFraction=Math.min(1,elevationReplayFraction+delta*Number($('elevationSpeed').value||1)/80);
  elevationPlaybackDistance=elevationReplayFraction*elevationTrace.at(-1).dist;
  let lo=0,hi=elevationTrace.length-1;while(lo<hi){const mid=(lo+hi)>>1;if(elevationTrace[mid].dist<elevationPlaybackDistance)lo=mid+1;else hi=mid}
@@ -12024,7 +11965,7 @@ $('elevationProgress').addEventListener('input',()=>{lhElevationMapLast=0;elevat
 $('elevationPlay').addEventListener('click',elevationPlay);$('elevationRotate').addEventListener('click',()=>elevationSetViewMode('rotate'));$('elevationPan').addEventListener('click',()=>elevationSetViewMode('pan'));
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&elevationPlaying)elevationStopPlayback()});
 
- 
+
 function elevationCameraPreset(view){
  if(!elevationTrace.length)return;
  if(view==='top'){elevationYaw=elevationInitialYaw;elevationPitch=75}
@@ -12046,8 +11987,8 @@ elevationCanvas.addEventListener('wheel',e=>{if(!elevationTrace.length)return;e.
 elevationCanvas.addEventListener('keydown',e=>{if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','+','-',' '].includes(e.key)){e.preventDefault();if(e.key===' ')return elevationPlay();if(e.key==='Home')$('elevationReset').click();if(e.shiftKey||elevationViewMode==='pan'){if(e.key==='ArrowLeft')elevationPanX-=18;if(e.key==='ArrowRight')elevationPanX+=18;if(e.key==='ArrowUp')elevationPanY-=18;if(e.key==='ArrowDown')elevationPanY+=18}else{if(e.key==='ArrowLeft')elevationYaw-=8;if(e.key==='ArrowRight')elevationYaw+=8;if(e.key==='ArrowUp')elevationPitch=Math.min(75,elevationPitch+5);if(e.key==='ArrowDown')elevationPitch=Math.max(15,elevationPitch-5)}if(e.key==='+')elevationZoom=Math.min(3,elevationZoom+.1);if(e.key==='-')elevationZoom=Math.max(.7,elevationZoom-.1);$('elevationPitch').value=String(elevationPitch);$('elevationZoom').value=String(elevationZoom);elevationDrawing()}});
 $('elevationColor').addEventListener('change',()=>{elevationColor=$('elevationColor').value==='grade'?'grade':'elevation';elevationLegendUpdate();elevationDrawing()});
 $('elevationExport').addEventListener('click',()=>{if(!elevationTrace.length)return;$('elevationCanvas').toBlob(blob=>{if(!blob)return;const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='LibreHeatmaps-3D-elevation.png';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1200)},'image/png')});
- 
- 
+
+
 const lhSpatialMotionQuery=window.matchMedia('(prefers-reduced-motion: reduce)');
 const lhSpatialRail=document.querySelector('.terrain-rail');
 if(lhSpatialRail){
@@ -12073,8 +12014,6 @@ window.addEventListener('resize',()=>{if($('elevationDialog').open)elevationDraw
 if(typeof ResizeObserver!=='undefined'){const geoResize=new ResizeObserver(()=>{if($('elevationDialog').open&&elevationTrace.length)lhElevationMapRefresh(true)});geoResize.observe($('elevationMapReference'))}
 
 
- 
- 
 const lhDashboardRoot=$('statsOverview');
 const lhDashCanvas=$('lhDashCanvas');
 const lhDashStorageKey='libreheatmaps:overview-cards:v2';
@@ -12128,7 +12067,7 @@ function lhDashboardSync(){
  const current=[...lhDashWidgets.keys()];
  if(!lhDashStored){
   lhDashState.visible=current.filter(id=>lhDashStarter.includes(id));
- 
+
   if(!lhDashState.visible.length)lhDashState.visible=current.slice(0,6);
   lhDashStored=true;lhDashSave();
  }
@@ -12173,7 +12112,7 @@ function lhDashMakeCard(d){
   if(d.rideId){const link=lhDashButton('View activity','Open recorded activity for '+d.label,()=>{lhRecordPreviewHide();openRidePreview(d.rideId)});
    link.className='lh-dash-card-link';card.append(link)}
  }
- 
+
  card.draggable=true;
  card.addEventListener('dragstart',e=>{e.dataTransfer?.setData('text/plain',d.id);if(e.dataTransfer)e.dataTransfer.effectAllowed='move'});
  card.addEventListener('dragover',e=>{e.preventDefault();card.classList.add('lh-dash-drag-target')});
@@ -12457,8 +12396,6 @@ $('lhDashCustomize').addEventListener('click',()=>{if(lhDashCustomizeOpen)lhOver
 $('lhDashReset').addEventListener('click',()=>{lhOverviewPrefs=lhOverviewBase();lhOverviewSave();lhOverviewSync()});
 
 
- 
- 
 const lhContextSets={
  overview:{title:'Overview',description:'Your dashboard and existing insights, all in one place.',items:[
   ['At a glance','lhOverviewGlanceSection'],['Your activity totals','overviewSummaryHeading'],['Personal records','overviewRecordsHeading'],
@@ -12513,10 +12450,10 @@ function lhContextBuild(key){
   root.append(button);
  }
 }
- 
+
 lhContextBuild('overview');
 
- 
+
 const lhCalState={open:false,year:new Date().getFullYear(),month:new Date().getMonth(),day:null,view:'month',initialized:false,data:null,loading:0,dayLoading:0};
 const lhCalMonthNames=['January','February','March','April','May','June','July','August','September','October','November','December'];
 const lhCalPad=n=>String(n).padStart(2,'0');
@@ -12624,7 +12561,6 @@ $('lhCalFocus').onchange=()=>{$('activityFocus').value=$('lhCalFocus').value;$('
 $('activityFocus').addEventListener('change',()=>{if(lhCalState.open){$('lhCalFocus').value=activityFocus;lhCalState.initialized=false;lhCalendarLoad(true)}});
 
 
-
 </script></body></html>'''
 
 
@@ -12668,7 +12604,7 @@ def latest_release(force=False):
             trusted = url == "https://github.com/{}/releases/download/{}/{}".format(RELEASE_REPO, tag, asset_name) and isinstance(digest,str) and bool(re.fullmatch(r"sha256:[a-fA-F0-9]{64}",digest))
             newer = number > version_tuple(VERSION)
             UPDATE_READY = {"version":name,"url":url,"digest":digest} if trusted and newer else None
-            return {"installed":VERSION,"latest":name,"newer":newer,"installable":UPDATE_READY is not None,"release_url":"https://github.com/{}/releases/tag/{}".format(RELEASE_REPO,tag),"message":message_override or ("Ready to install" if UPDATE_READY else "You already have the latest release" if number == version_tuple(VERSION) else "This build is newer than the latest published release" if not newer else "GitHub release is missing a verified ZIP and SHA-256 digest")}
+            return {"installed":VERSION,"latest":name,"newer":newer,"installable":UPDATE_READY is not None,"release_url":"https://github.com/{}/releases/tag/{}".format(RELEASE_REPO,tag),"message":message_override or ("Ready to install" if UPDATE_READY else "You already have the latest release" if number == version_tuple(VERSION) else "Your installed version is newer than the latest published release" if not newer else "GitHub release is missing a verified ZIP and SHA-256 digest")}
         if cached_data and ((not force and now - checked_at < 3600) or now < limited_until):
             return result(cached_data, "Showing the last verified release check; GitHub is temporarily limiting requests." if now < limited_until else None)
         if now < limited_until:
@@ -12803,7 +12739,7 @@ def install_verified_release():
                         if original.is_file() and original.name not in verified_zip.namelist():
                             raise ValueError("Previous-version backup is incomplete")
                 update_phase = "flushing verified backup"
-                 
+
                 with open(temp_archive, "r+b") as stored:
                     stored.flush()
                     os.fsync(stored.fileno())
@@ -13409,8 +13345,8 @@ class Handler(BaseHTTPRequestHandler):
                         connection.execute("DELETE FROM activity_edit_log")
                         connection.execute("DELETE FROM activity_route_repairs")
                         connection.execute("DELETE FROM import_history")
-                         
-                         
+
+
                         connection.execute("DELETE FROM app_settings WHERE key LIKE 'garmin_personal_synced:%' OR key LIKE 'garmin_personal_nogps:%' OR key LIKE 'garmin_history_%'")
                 except sqlite3.Error:
                     self.respond({"error": "Unable to clear local activities"}, 500)
@@ -13614,9 +13550,7 @@ def log_startup_failure():
             pass
 
 
-
 def management_cli(argv):
-    """Offline/local settings management; no account secrets are displayed."""
     global DB_PATH
     p=argparse.ArgumentParser(prog='LibreHeatmaps.py manage',description='Local SSH/terminal management (no browser required)')
     p.add_argument('--data-dir',type=Path,default=Path.home()/'.libreheatmaps',help='The same data directory used by the running app')
@@ -13668,17 +13602,16 @@ def main():
         management_cli(sys.argv[2:])
         return
     global DB_PATH, SERVER_STARTED
-    parser = argparse.ArgumentParser(description="LibreHeatmaps local GPS activity viewer")
+    parser = argparse.ArgumentParser(description="LibreHeatmaps local GPS activity viewer", epilog="For local administration, use manage --help.")
+    parser.add_argument("--version", action="version", version="LibreHeatmaps " + VERSION)
     parser.add_argument("--port", type=int, default=DEFAULT_WEB_PORT, help="Local browser port (default 63120; use 0 only for a temporary port)")
-    parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--no-browser", action="store_true", help="Run headless until stopped")
     default_data = Path.home() / ".libreheatmaps"
     parser.add_argument("--data-dir", type=Path, default=default_data)
     parser.add_argument("--background", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if os.name != "nt" and not args.background and not args.no_browser and args.port == DEFAULT_WEB_PORT and args.data_dir == default_data:
         gui_python = Path(sys.executable)
-        if not gui_python.is_file():
-            gui_python = Path(sys.executable)
         if gui_python.is_file() and Path(__file__).is_file():
             log_dir = args.data_dir.expanduser().resolve()
             log_dir.mkdir(parents=True, exist_ok=True)
