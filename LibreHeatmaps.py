@@ -38,7 +38,7 @@ import webbrowser
 import zipfile
 import zlib
 
-VERSION = "1.3.3"
+VERSION = "1.3.4"
 DEFAULT_WEB_PORT = 63120
 FORMATS = (".fit", ".fit.gz", ".gpx", ".gpx.gz", ".tcx", ".tcx.gz", ".kml", ".kml.gz", ".kmz", ".geojson", ".geojson.gz")
 MAP_FORMAT_LIMIT = 64 * 1024 * 1024
@@ -52,6 +52,7 @@ JOB = {"status": "idle", "processed": 0, "total": 0, "added": 0, "skipped": 0, "
 VIEW_CACHE = OrderedDict()
 VIEW_CACHE_BYTES = 0
 MAX_VIEW_CACHE_BYTES = 64 * 1024 * 1024
+TRACK_LOCK = threading.Lock()
 TRACK_CACHE = OrderedDict()
 TRACK_CACHE_BYTES = 0
 MAX_TRACK_CACHE_BYTES = 256 * 1024 * 1024
@@ -171,7 +172,7 @@ def points_fit(stream, summary=None):
     last_altitude = None
     altitude_samples = moving_samples = 0
     sampled_temp_sum = sampled_temp_count = 0
-    while remaining:
+    while remaining > 0:
         h = read_exact(stream, 1)[0]
         remaining -= 1
         if h & 0x80:
@@ -197,6 +198,8 @@ def points_fit(stream, summary=None):
                 dev = read_exact(stream, dev_count * 3)
                 remaining -= len(dev)
                 fields.extend((255, dev[i + 1], dev[i + 2]) for i in range(0, len(dev), 3))
+            if remaining < 0:
+                raise ValueError("Truncated FIT definition")
             definitions[local] = (global_number, endian, fields)
         else:
             if local not in definitions:
@@ -1105,6 +1108,12 @@ def init_db():
         con.execute("CREATE TABLE IF NOT EXISTS activity_route_repairs (activity_id INTEGER PRIMARY KEY, original_coordinates BLOB NOT NULL, original_point_count INTEGER NOT NULL, original_distance_m REAL NOT NULL, original_bbox TEXT NOT NULL, original_telemetry BLOB, original_telemetry_count INTEGER, edits TEXT NOT NULL, applied_at TEXT NOT NULL)")
         con.execute("CREATE TABLE IF NOT EXISTS heatmap_track_cache (activity_id INTEGER PRIMARY KEY, source_digest TEXT NOT NULL, payload BLOB NOT NULL)")
         con.execute("CREATE TABLE IF NOT EXISTS heatmap_view_cache (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, digest TEXT NOT NULL, payload BLOB NOT NULL, used INTEGER NOT NULL DEFAULT 0)")
+        con.execute("CREATE TABLE IF NOT EXISTS archived_sources (archive_id INTEGER NOT NULL, original_source_id INTEGER NOT NULL, copied_id INTEGER, source_key TEXT NOT NULL, label TEXT NOT NULL, provider TEXT NOT NULL, fields_json TEXT NOT NULL, coordinates BLOB, route_stats TEXT, telemetry BLOB, sample_count INTEGER, PRIMARY KEY(archive_id,original_source_id))")
+        con.execute("CREATE TABLE IF NOT EXISTS archived_preferences (archive_id INTEGER PRIMARY KEY, choices_json TEXT, updated_at TEXT, fields_json TEXT, coordinates BLOB, route_stats TEXT, telemetry BLOB, sample_count INTEGER)")
+        con.execute("CREATE TABLE IF NOT EXISTS map_revision (id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL)")
+        con.execute("INSERT OR IGNORE INTO map_revision VALUES (1,hex(randomblob(16)))")
+        for label, event in (("insert","INSERT"),("delete","DELETE"),("change","UPDATE OF name,sport,day,bike,west,south,east,north,point_count,coordinates")):
+            con.execute(f"CREATE TRIGGER IF NOT EXISTS map_revision_{label} AFTER {event} ON activities BEGIN UPDATE map_revision SET revision=hex(randomblob(16)) WHERE id=1; END")
 
 
 DEFAULT_APPEARANCE = {"mode":"dark","online":True,"palette":"classic","routes":True,"heat":True,"radius":5,"definition":78,"intensity":120,"opacity":84,"bike_routes":True,"bike_tint_color":"#54dc96"}
@@ -1207,26 +1216,6 @@ def focus_activity_bounds(boxes):
     radius = min(.16, max(.045, max(longitude_spread, latitude_spread) * .9))
     half_lon = radius / cosine
     return [max(-180, longitude - half_lon), max(-85, latitude - radius), min(180, longitude + half_lon), min(85, latitude + radius)]
-
-def recover_fit_summary(stream, filename):
-    summary = {}
-    source = BoundedStream(stream)
-    if filename.lower().endswith(".gz"):
-        source = BoundedStream(gzip.GzipFile(fileobj=source))
-    for _ in points_fit(source, summary):
-        pass
-    return summary
-
-
-def recover_xml_telemetry(stream, filename):
-    summary={}
-    source=BoundedStream(stream)
-    if filename.lower().endswith('.gz'):
-        source=BoundedStream(gzip.GzipFile(fileobj=source))
-    parser=points_gpx if filename.lower().endswith(('.gpx','.gpx.gz')) else points_tcx
-    for _ in parser(source,summary):pass
-    return {'_telemetry':summary.get('_telemetry',[])}
-
 
 SOURCE_CHOICE_FIELDS = ('name','sport','day','bike','gear_id','recorded_distance_m',
     'moving_seconds','elapsed_seconds','elevation_m','avg_speed','max_speed',
@@ -1551,6 +1540,30 @@ def _telemetry_near(a, b, distance_limit=80):
         return False
 
 
+def recording_checkpoints(samples):
+    import bisect
+    if len(samples) < 8:
+        return None
+    times = [sample[0] for sample in samples]
+    if times[-1] <= times[0] or any(a > b for a, b in zip(times, times[1:])):
+        return None
+    checkpoints = []
+    for step in range(1, 10):
+        target = times[0] + (times[-1] - times[0]) * step / 10
+        index = bisect.bisect_left(times, target)
+        if index >= len(samples):
+            return None
+        a, b = samples[index - 1], samples[index]
+        if b[0] == target:
+            checkpoints.append(b)
+        elif b[0] - a[0] > 120:
+            return None
+        else:
+            fraction = (target - a[0]) / (b[0] - a[0])
+            checkpoints.append([target] + [a[k] + (b[k] - a[k]) * fraction for k in (1, 2)])
+    return checkpoints
+
+
 def matching_existing_recording(con, info, day, distance):
     samples=info.get('_telemetry') or []
     if len(samples)<2 or distance<1000 or not day:
@@ -1570,19 +1583,31 @@ def matching_existing_recording(con, info, day, distance):
     except OverflowError:
         return None
     allowance=max(60,distance*.03)
-    sql=('SELECT a.id,t.payload FROM activities a JOIN activity_telemetry t ON t.activity_id=a.id '
+    checkpoints = recording_checkpoints(samples)
+    if not checkpoints:
+        return None
+    sql=('SELECT a.id,t.payload,a.sport FROM activities a JOIN activity_telemetry t ON t.activity_id=a.id '
          'WHERE a.day BETWEEN ? AND ? AND a.distance_m BETWEEN ? AND ? '
-         'ORDER BY a.id LIMIT 100')
-    candidates=con.execute(sql,(lower,upper,distance-allowance,distance+allowance)).fetchall()
+         'ORDER BY a.id')
+    candidates=con.execute(sql,(lower,upper,distance-allowance,distance+allowance))
     matches=[]
-    for candidate_id,payload in candidates:
+    for candidate_id,payload,sport in candidates:
+        kinds = [(value or '').casefold() for value in (sport, info.get('sport'))]
+        if all(value not in ('','unknown','route') for value in kinds):
+            cycling = [any(term in value for term in ('ride','bik','cycl','velo')) for value in kinds]
+            if cycling[0] != cycling[1]:
+                continue
         try:
             old=json.loads(zlib.decompress(payload))
             if len(old)<2:continue
             before,after=old[0],old[-1]
             if (abs(first[0]-before[0])<=120 and abs(last[0]-after[0])<=120
                 and _telemetry_near(first,before) and _telemetry_near(last,after)):
-                matches.append(candidate_id)
+                previous = recording_checkpoints(old)
+                if previous and all(_telemetry_near(a,b,180) for a,b in zip(checkpoints,previous)):
+                    matches.append(candidate_id)
+                    if len(matches) > 1:
+                        return None
         except (TypeError,ValueError,IndexError,zlib.error,OverflowError):
             continue
     return matches[0] if len(matches)==1 else None
@@ -2422,6 +2447,10 @@ def garmin_local_activity_ids(con):
 
 
     present=set()
+    for (label,) in con.execute("SELECT label FROM activity_source_versions WHERE provider='Garmin'"):
+        match=re.match(r'^(\d{1,18})-',label)
+        if match:
+            present.add(int(match.group(1)))
     for (filename,) in con.execute("SELECT filename FROM activities WHERE filename LIKE 'Garmin/%' OR filename LIKE 'Garmin-%'"):
         match=re.match(r"(?i)^garmin[/\-]([0-9]{1,18})-",filename)
         if match:
@@ -2782,23 +2811,41 @@ def safe_activity_id(params):
     return int(value)
 
 
+def editable_originals(current, old):
+    originals = dict(current)
+    if old:
+        before, after = json.loads(old[0]), json.loads(old[1])
+        for key in EDITABLE_ACTIVITY_FIELDS:
+            if key in before and key in after and before[key] != after[key]:
+                originals[key] = before[key]
+    return originals
+
+
 def edit_activity_details(activity_id, action=None, changes=None):
+    if action is None:
+        return read_or_edit_activity(activity_id, action, changes)
+    with STATE_LOCK:
+        if JOB['status']=='running':
+            raise ValueError('Finish importing before editing this activity')
+        return read_or_edit_activity(activity_id, action, changes)
+
+
+def read_or_edit_activity(activity_id, action, changes):
     if type(activity_id) is not int or not 0 < activity_id < 10**12:
         raise ValueError('Select an activity')
-    if action:
-        with STATE_LOCK:
-            if JOB['status']=='running':raise ValueError('Finish importing before editing this activity')
     with db_connect() as con:
+        if action:
+            con.execute('BEGIN IMMEDIATE')
         row=con.execute('SELECT '+','.join(EDITABLE_ACTIVITY_FIELDS)+' FROM activities WHERE id=?',(activity_id,)).fetchone()
         if row is None:raise ValueError('Activity not found')
         current=dict(zip(EDITABLE_ACTIVITY_FIELDS,row))
         old=con.execute('SELECT originals,values_json,updated_at FROM activity_overrides WHERE activity_id=?',(activity_id,)).fetchone()
         if action is None:
             known_gear=con.execute("SELECT TRIM(bike),MAX(COALESCE(gear_id,'')),COUNT(*) FROM activities WHERE bike IS NOT NULL AND TRIM(bike)!='' GROUP BY LOWER(TRIM(bike)) ORDER BY COUNT(*) DESC,TRIM(bike) COLLATE NOCASE LIMIT 100").fetchall()
-            return {'id':activity_id,'values':current,'edited':bool(old),'original':{**current,**json.loads(old[0])} if old else current,'updated_at':old[2] if old else None,'gear_options':[{'name':name,'gear_id':gid,'count':count} for name,gid,count in known_gear]}
+            return {'id':activity_id,'values':current,'edited':bool(old),'original':editable_originals(current,old),'updated_at':old[2] if old else None,'gear_options':[{'name':name,'gear_id':gid,'count':count} for name,gid,count in known_gear]}
         if action=='restore':
             if old:
-                originals={**current,**json.loads(old[0])}
+                originals=editable_originals(current,old)
                 con.execute('UPDATE activities SET '+','.join(k+'=?' for k in EDITABLE_ACTIVITY_FIELDS)+' WHERE id=?',tuple(originals[k] for k in EDITABLE_ACTIVITY_FIELDS)+(activity_id,))
                 con.execute('DELETE FROM activity_overrides WHERE activity_id=?',(activity_id,))
                 con.execute('INSERT INTO activity_edit_log(activity_id,changed_at,previous,updated) VALUES(?,?,?,?)',(activity_id,dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),json.dumps(current),json.dumps(originals)))
@@ -2808,6 +2855,9 @@ def edit_activity_details(activity_id, action=None, changes=None):
             for key in EDITABLE_ACTIVITY_FIELDS:
                 value=changes[key]
                 if key in ('name','sport','bike','gear_id'):
+                    if value in (None,'') and key in ('bike','gear_id') and current[key] is None:
+                        validated[key]=None
+                        continue
                     if value is None and key in ('bike','gear_id'):value=''
                     if not isinstance(value,str):raise ValueError('Expected text for '+key)
                     value=value.strip()
@@ -2825,18 +2875,18 @@ def edit_activity_details(activity_id, action=None, changes=None):
                     elif type(value) not in (int,float) or not math.isfinite(value) or not (-80<=value<limits[key] if key.endswith('temp_c') else 0<=value<limits[key]):
                         raise ValueError('Invalid '+key+' measurement')
                 validated[key]=value
-            original={**current,**json.loads(old[0])} if old else current
+            original=editable_originals(current,old)
             now=dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')
             con.execute('UPDATE activities SET '+','.join(k+'=?' for k in EDITABLE_ACTIVITY_FIELDS)+' WHERE id=?',tuple(validated[k] for k in EDITABLE_ACTIVITY_FIELDS)+(activity_id,))
             if validated==original:
                 con.execute('DELETE FROM activity_overrides WHERE activity_id=?',(activity_id,))
             else:
-                con.execute('INSERT INTO activity_overrides(activity_id,originals,values_json,updated_at) VALUES(?,?,?,?) ON CONFLICT(activity_id) DO UPDATE SET values_json=excluded.values_json,updated_at=excluded.updated_at',(activity_id,json.dumps(original),json.dumps(validated),now))
+                con.execute('INSERT INTO activity_overrides(activity_id,originals,values_json,updated_at) VALUES(?,?,?,?) ON CONFLICT(activity_id) DO UPDATE SET originals=excluded.originals,values_json=excluded.values_json,updated_at=excluded.updated_at',(activity_id,json.dumps(original),json.dumps(validated),now))
             con.execute('INSERT INTO activity_edit_log(activity_id,changed_at,previous,updated) VALUES(?,?,?,?)',(activity_id,now,json.dumps(current),json.dumps(validated)))
         else:raise ValueError('Unknown edit action')
     clear_render_caches(include_tracks=False)
     start_heat_warmup()
-    return edit_activity_details(activity_id)
+    return read_or_edit_activity(activity_id,None,None)
 
 
 def reapply_activity_override(con, activity_id):
@@ -2978,12 +3028,20 @@ def route_after_proposals(points, proposals):
 
 
 def route_review(activity_id, action=None, selection=None):
+    if action is None:
+        return review_route_data(activity_id, action, selection)
+    with STATE_LOCK:
+        if JOB['status']=='running':
+            raise ValueError('Finish importing before editing the stored route')
+        return review_route_data(activity_id, action, selection)
+
+
+def review_route_data(activity_id, action, selection):
     if type(activity_id) is not int or not 0<activity_id<10**12:raise ValueError('Invalid activity ID')
     if action is not None and action not in ('apply','restore'):raise ValueError('Unknown route action')
-    if action:
-        with STATE_LOCK:
-            if JOB['status']=='running':raise ValueError('Finish importing before editing the stored route')
     with db_connect() as con:
+        if action:
+            con.execute('BEGIN IMMEDIATE')
         row=con.execute('SELECT coordinates,point_count,distance_m,west,south,east,north FROM activities WHERE id=?',(activity_id,)).fetchone()
         if row is None:raise ValueError('Activity not found')
         saved=con.execute('SELECT original_coordinates,original_point_count,original_distance_m,original_bbox,original_telemetry,original_telemetry_count,edits,applied_at FROM activity_route_repairs WHERE activity_id=?',(activity_id,)).fetchone()
@@ -3021,7 +3079,7 @@ def route_review(activity_id, action=None, selection=None):
         return {'activity_id':activity_id,'applied':True,'applied_at':saved[7],
                 'changes':json.loads(saved[6]),'original_distance_m':saved[2],'current_distance_m':row[2],
                 'message':'Original GPS track and sensor coordinates are preserved in the local database and can be restored.'}
-    telemetry=con_telemetry=None
+    telemetry=None
     with db_connect() as con:
         telemetry=con.execute('SELECT payload FROM activity_telemetry WHERE activity_id=?',(activity_id,)).fetchone()
     points=geometry_data(row[0]); proposals=[]
@@ -4224,7 +4282,7 @@ def calendar_overview(params):
     if len(year_text)!=4 or not year_text.isascii() or not year_text.isdecimal():
         raise ValueError('Invalid calendar year')
     year=int(year_text)
-    if not 1900 <= year <= 2100:raise ValueError('Calendar year outside supported range')
+    if not 1900 <= year <= 2200:raise ValueError('Calendar year outside supported range')
     focus=params.get('focus',['cycling'])[0]
     where,args=filter_query({'focus':[focus]})
     criteria=(where+' AND ' if where else ' WHERE ')+'day>=? AND day<?'
@@ -4447,13 +4505,13 @@ def activity_preview(params):
 
 def cached_projected_track_with_chunks(activity_id, compressed, epoch, con=None, save_projection=True):
     global TRACK_CACHE_BYTES
-    cache_key=(epoch,activity_id)
-    with STATE_LOCK:
+    source_digest=hashlib.blake2b(compressed,digest_size=12).hexdigest()
+    cache_key=(activity_id,source_digest)
+    with TRACK_LOCK:
         found=TRACK_CACHE.get(cache_key)
         if found is not None:
             TRACK_CACHE.move_to_end(cache_key)
             return found
-    source_digest=hashlib.blake2b(compressed,digest_size=12).hexdigest()
     if con is not None:
         try:
             row=con.execute('SELECT payload FROM heatmap_track_cache WHERE activity_id=? AND source_digest=?',(activity_id,source_digest)).fetchone()
@@ -4467,7 +4525,10 @@ def cached_projected_track_with_chunks(activity_id, compressed, epoch, con=None,
                         value=(restored,saved_chunks)
                         size=len(restored)*8+len(saved_chunks)*72
                         if size<=MAX_TRACK_CACHE_BYTES:
-                            with STATE_LOCK:
+                            with TRACK_LOCK:
+                                if cache_key in TRACK_CACHE:
+                                    TRACK_CACHE.move_to_end(cache_key)
+                                    return TRACK_CACHE[cache_key]
                                 while TRACK_CACHE and TRACK_CACHE_BYTES+size>MAX_TRACK_CACHE_BYTES:
                                     _,stale=TRACK_CACHE.popitem(last=False)
                                     TRACK_CACHE_BYTES-=len(stale[0])*8+len(stale[1])*72
@@ -4505,7 +4566,7 @@ def cached_projected_track_with_chunks(activity_id, compressed, epoch, con=None,
         except (sqlite3.Error,ValueError,OverflowError,MemoryError):
             pass
     if size<=MAX_TRACK_CACHE_BYTES:
-        with STATE_LOCK:
+        with TRACK_LOCK:
             previous=TRACK_CACHE.get(cache_key)
             if previous is not None:
                 TRACK_CACHE.move_to_end(cache_key)
@@ -4532,8 +4593,9 @@ def clear_render_caches(include_tracks=False):
                     con.execute("DELETE FROM heatmap_view_cache")
             except sqlite3.Error:
                 pass
-            TRACK_CACHE.clear()
-            TRACK_CACHE_BYTES = 0
+            with TRACK_LOCK:
+                TRACK_CACHE.clear()
+                TRACK_CACHE_BYTES = 0
 
 
 def _clip_segment(x0, y0, x1, y1, xmin, ymin, xmax, ymax):
@@ -4555,18 +4617,13 @@ def _clip_segment(x0, y0, x1, y1, xmin, ymin, xmax, ymax):
 
 
 def heatmap_view_fingerprint(con):
-    hasher=hashlib.blake2b(digest_size=20)
-    hasher.update(b'libre-heat-view-with-activity-visits-v3')
-    for row in con.execute('SELECT id,name,sport,day,bike,west,south,east,north,point_count,LENGTH(coordinates) FROM activities ORDER BY id'):
-        hasher.update(json.dumps(row,separators=(',',':')).encode('utf-8'))
-    return hasher.hexdigest()
+    return '4:' + con.execute("SELECT revision FROM map_revision WHERE id=1").fetchone()[0]
 
 
-def read_persisted_view(key):
+def read_persisted_view(key,fingerprint):
     try:
         digest=hashlib.sha256(key.encode('utf-8')).hexdigest()
         with db_connect() as con:
-            fingerprint=heatmap_view_fingerprint(con)
             row=con.execute('SELECT fingerprint,digest,payload FROM heatmap_view_cache WHERE key=?',(digest,)).fetchone()
         if not row or row[0]!=fingerprint or len(row[2])>8*1024*1024 or hashlib.sha256(row[2]).hexdigest()!=row[1]:return None
         decoder=zlib.decompressobj()
@@ -4579,7 +4636,7 @@ def read_persisted_view(key):
         return None
 
 
-def persist_view(key,data,expected_epoch):
+def persist_view(key,data,expected_epoch,fingerprint):
     if len(data)>12*1024*1024:return
     try:
         zipped=zlib.compress(data,1)
@@ -4587,7 +4644,8 @@ def persist_view(key,data,expected_epoch):
         with STATE_LOCK:
             if CACHE_STATE['epoch']!=expected_epoch:return
         with db_connect() as con:
-            fingerprint=heatmap_view_fingerprint(con)
+            con.execute('BEGIN IMMEDIATE')
+            if fingerprint!=heatmap_view_fingerprint(con):return
             con.execute('INSERT OR REPLACE INTO heatmap_view_cache(key,fingerprint,digest,payload,used) VALUES (?,?,?,?,?)',
                 (hashlib.sha256(key.encode('utf-8')).hexdigest(),fingerprint,hashlib.sha256(zipped).hexdigest(),zipped,int(time.time())))
             count,size=con.execute('SELECT COUNT(*),COALESCE(SUM(LENGTH(payload)),0) FROM heatmap_view_cache').fetchone()
@@ -4618,11 +4676,17 @@ def _heat_worker_chunk(task):
     return _heat_accumulate(ids,z,lo_x,hi_x,lo_y,hi_y,gscale,dscale,geom_step,epoch,superseded,False)
 
 
+def selected_tracks(con, ids):
+    for start in range(0,len(ids),900):
+        batch=ids[start:start+900]
+        yield from con.execute('SELECT id,coordinates FROM activities WHERE id IN ('+','.join('?' for _ in batch)+')',batch)
+
+
 def _heat_accumulate(ids,z,lo_x,hi_x,lo_y,hi_y,gscale,dscale,geom_step,epoch,cancelled,save_projection=True):
     if not ids:return set(),{},0
     paths=set();counts={};selected=0
     with db_connect() as con:
-        for activity_id,compressed in con.execute('SELECT id,coordinates FROM activities WHERE id IN ('+','.join('?' for _ in ids)+')',ids):
+        for activity_id,compressed in selected_tracks(con,ids):
             if cancelled():raise ViewCancelled()
             selected+=1
             coords,chunks=cached_projected_track_with_chunks(activity_id,compressed,epoch,con,save_projection=save_projection)
@@ -4726,10 +4790,12 @@ def create_view(params,cancelled=lambda:False):
             return VIEW_CACHE[key]
         epoch=CACHE_STATE['epoch']
     sql,args=filter_query(params,True)
-    saved=read_persisted_view(key)
+    with db_connect() as con:
+        fingerprint=heatmap_view_fingerprint(con)
+    saved=read_persisted_view(key,fingerprint)
     if saved is not None and not cancelled():
         with STATE_LOCK:
-            if CACHE_STATE['epoch']==epoch and len(saved)<=MAX_VIEW_CACHE_BYTES:
+            if CACHE_STATE['epoch']==epoch and key not in VIEW_CACHE and len(saved)<=MAX_VIEW_CACHE_BYTES:
                 while VIEW_CACHE and (len(VIEW_CACHE)>=12 or VIEW_CACHE_BYTES+len(saved)>MAX_VIEW_CACHE_BYTES):
                     _,stale=VIEW_CACHE.popitem(last=False);VIEW_CACHE_BYTES-=len(stale)
                 VIEW_CACHE[key]=saved;VIEW_CACHE_BYTES+=len(saved)
@@ -4813,11 +4879,11 @@ def create_view(params,cancelled=lambda:False):
           'visitStep':density_step,'visits':[[x,y,n] for (x,y),n in sorted(counts.items())]}
     encoded=json.dumps(data,separators=(',',':')).encode()
     with STATE_LOCK:
-        if CACHE_STATE['epoch']==epoch and len(encoded)<=MAX_VIEW_CACHE_BYTES:
+        if CACHE_STATE['epoch']==epoch and key not in VIEW_CACHE and len(encoded)<=MAX_VIEW_CACHE_BYTES:
             while VIEW_CACHE and (len(VIEW_CACHE)>=12 or VIEW_CACHE_BYTES +len(encoded)>MAX_VIEW_CACHE_BYTES):
                 _,stale=VIEW_CACHE.popitem(last=False);VIEW_CACHE_BYTES-=len(stale)
             VIEW_CACHE[key]=encoded;VIEW_CACHE_BYTES+=len(encoded)
-    if not cancelled():persist_view(key,encoded,epoch)
+    if not cancelled():persist_view(key,encoded,epoch,fingerprint)
     return encoded
 
 
@@ -4933,7 +4999,7 @@ def duplicate_library_scan():
             else:
                 rows=con.execute("SELECT a.id,a.name,a.day,a.sport,a.filename,a.distance_m,a.point_count,a.moving_seconds,"
                              "a.recorded_distance_m,a.bike,t.payload,t.sample_count "
-                             "FROM activities a JOIN activity_telemetry t ON a.id=t.activity_id ORDER BY a.id").fetchall()
+                             "FROM activities a JOIN activity_telemetry t ON a.id=t.activity_id WHERE a.distance_m>=1000 AND a.day IS NOT NULL AND t.sample_count>=8 ORDER BY a.id")
             archived=[{'id':a,'original_id':o,'kept_id':k,'archived_at':day,'name':name}
                       for a,o,k,day,name in con.execute("SELECT archive_id,original_id,kept_id,archived_at,json_extract(metadata,'$.name') FROM archived_duplicates ORDER BY archive_id DESC")]
     prepared=[]
@@ -4986,8 +5052,10 @@ def duplicate_library_scan():
                             'median_route_offset_m':round(sorted(distances)[len(distances)//2])})
             if len(matches)>=250:break
         if len(matches)>=250:break
-    with db_connect() as con: combined_sources=source_version_review(con)
-    return {'pairs':matches,'archived':archived,'combined_sources':combined_sources,'activity_count':total,'truncated':len(matches)>=250,
+    with db_connect() as con:
+        combined_count=con.execute('SELECT COUNT(*) FROM (SELECT activity_id FROM activity_source_versions GROUP BY activity_id HAVING COUNT(*)>1)').fetchone()[0]
+        combined_sources=source_version_review(con)
+    return {'pairs':matches,'archived':archived,'combined_sources':combined_sources,'combined_count':combined_count,'activity_count':total,'truncated':len(matches)>=250,
             'compared':len(prepared),'warning':'This scan supports 30,000 activities at a time; archived items remain restorable.' if total>30000 else '',
             'message':'Only very close timestamped GPS recordings are suggested. Inspect each pair before archiving.'}
 
@@ -5026,15 +5094,18 @@ def duplicate_library_action(action):
                 con.execute('DELETE FROM activity_telemetry WHERE activity_id=?',(remove,))
                 con.execute('DELETE FROM speed_filter_exceptions WHERE activity_id=?',(remove,))
                 con.execute('DELETE FROM heatmap_track_cache WHERE activity_id=?',(remove,))
-                for row in con.execute('SELECT source_key,label,provider,fields_json,coordinates,route_stats,telemetry,sample_count FROM activity_source_versions WHERE activity_id=?',(remove,)).fetchall():
-                    con.execute('INSERT OR IGNORE INTO activity_source_versions(activity_id,source_key,label,provider,fields_json,coordinates,route_stats,telemetry,sample_count) VALUES(?,?,?,?,?,?,?,?,?)',
-                                (keep,)+tuple(row))
+                archive_id=cur.lastrowid
+                con.execute('INSERT INTO archived_preferences SELECT ?,c.choices_json,c.updated_at,b.fields_json,b.coordinates,b.route_stats,b.telemetry,b.sample_count FROM activities a LEFT JOIN activity_source_choices c ON c.activity_id=a.id LEFT JOIN activity_source_baselines b ON b.activity_id=a.id WHERE a.id=?',(archive_id,remove))
+                for row in con.execute('SELECT id,source_key,label,provider,fields_json,coordinates,route_stats,telemetry,sample_count FROM activity_source_versions WHERE activity_id=?',(remove,)):
+                    copied=con.execute('INSERT OR IGNORE INTO activity_source_versions(activity_id,source_key,label,provider,fields_json,coordinates,route_stats,telemetry,sample_count) VALUES(?,?,?,?,?,?,?,?,?)',
+                                (keep,)+tuple(row[1:]))
+                    con.execute('INSERT INTO archived_sources VALUES(?,?,?,?,?,?,?,?,?,?,?)',(archive_id,row[0],copied.lastrowid if copied.rowcount else None)+tuple(row[1:]))
                 con.execute('DELETE FROM activity_source_versions WHERE activity_id=?',(remove,))
                 con.execute('DELETE FROM activity_source_choices WHERE activity_id=?',(remove,))
                 con.execute('DELETE FROM activity_source_baselines WHERE activity_id=?',(remove,))
                 apply_global_source_preferences(con,keep)
                 con.execute('DELETE FROM activities WHERE id=?',(remove,))
-                archive_id=cur.lastrowid
+                con.execute('DELETE FROM activity_edit_log WHERE activity_id=?',(remove,))
             clear_render_caches(include_tracks=True)
             return {'ok':True,'archived_id':archive_id,'remaining':keep}
         if set(action)!={'action','archive_id'} or type(action['archive_id'])!=int or action['archive_id']<=0:
@@ -5050,6 +5121,9 @@ def duplicate_library_action(action):
                 raise ValueError('This source is already imported; no changes made')
             if con.execute('SELECT 1 FROM activities WHERE id=?',(original,)).fetchone():
                 values.pop('id',None)
+            allowed={item[1] for item in con.execute('PRAGMA table_info(activities)')}
+            if not set(values)<=allowed or values.get('id',original)!=original:
+                raise ValueError('Archived activity has incompatible fields')
             columns=list(values)
             cursor=con.execute('INSERT INTO activities ('+','.join(columns)+') VALUES ('+','.join('?' for _ in columns)+')',tuple(values.values()))
             restored=values.get('id',cursor.lastrowid)
@@ -5057,8 +5131,31 @@ def duplicate_library_action(action):
                 con.execute('INSERT INTO activity_telemetry(activity_id,payload,sample_count) VALUES(?,?,?)',(restored,telemetry,count))
             if speed is not None:
                 con.execute('INSERT INTO speed_filter_exceptions(activity_id,included) VALUES(?,?)',(restored,speed))
-            con.execute('DELETE FROM archived_duplicates WHERE archive_id=?',(action['archive_id'],))
-        clear_render_caches()
+            archive_id=action['archive_id']
+            keep=con.execute('SELECT kept_id FROM archived_duplicates WHERE archive_id=?',(archive_id,)).fetchone()[0]
+            choices=con.execute('SELECT choices_json FROM activity_source_choices WHERE activity_id=?',(keep,)).fetchone()
+            protected=set(json.loads(choices[0]).values()) if choices else set()
+            remap={}
+            changed=False
+            for src in con.execute('SELECT original_source_id,copied_id,source_key,label,provider,fields_json,coordinates,route_stats,telemetry,sample_count FROM archived_sources WHERE archive_id=?',(archive_id,)):
+                remap[src[0]]=con.execute('INSERT INTO activity_source_versions(activity_id,source_key,label,provider,fields_json,coordinates,route_stats,telemetry,sample_count) VALUES(?,?,?,?,?,?,?,?,?)',(restored,)+src[2:]).lastrowid
+                if src[1] is not None and src[1] not in protected:
+                    deleted=con.execute('DELETE FROM activity_source_versions WHERE activity_id=? AND id=? AND source_key=? AND label=? AND provider=? AND fields_json=? AND coordinates IS ? AND route_stats IS ? AND telemetry IS ? AND sample_count IS ?',(keep,)+src[1:])
+                    changed=changed or bool(deleted.rowcount)
+            if not remap:
+                seed_source_version(con,restored)
+            prefs=con.execute('SELECT choices_json,updated_at,fields_json,coordinates,route_stats,telemetry,sample_count FROM archived_preferences WHERE archive_id=?',(archive_id,)).fetchone()
+            if prefs and prefs[0]:
+                mapped={k:remap[v] for k,v in json.loads(prefs[0]).items() if v in remap}
+                con.execute('INSERT INTO activity_source_choices VALUES(?,?,?)',(restored,json.dumps(mapped),prefs[1]))
+            if prefs and prefs[2]:
+                con.execute('INSERT INTO activity_source_baselines VALUES(?,?,?,?,?,?)',(restored,)+prefs[2:])
+            if changed:
+                apply_global_source_preferences(con,keep)
+            con.execute('DELETE FROM archived_preferences WHERE archive_id=?',(archive_id,))
+            con.execute('DELETE FROM archived_sources WHERE archive_id=?',(archive_id,))
+            con.execute('DELETE FROM archived_duplicates WHERE archive_id=?',(archive_id,))
+        clear_render_caches(include_tracks=True)
         return {'ok':True,'restored_id':restored}
 
 def ride_telemetry(params):
@@ -5112,9 +5209,17 @@ def make_library_backup():
                 source.backup(target, pages=256, sleep=0.05)
                 target.commit()
             with closing(sqlite3.connect(str(snapshot), timeout=40)) as check:
+                check.execute('DROP TABLE IF EXISTS heatmap_index_cache')
+                check.execute('DELETE FROM heatmap_track_cache')
+                check.execute('DELETE FROM heatmap_view_cache')
+                check.commit()
+                if check.execute('PRAGMA freelist_count').fetchone()[0]:
+                    check.execute('VACUUM')
                 if check.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
                     raise ValueError('Library database integrity check failed')
                 count = check.execute('SELECT COUNT(*) FROM activities').fetchone()[0]
+            if snapshot.stat().st_size > MAX_UPLOAD:
+                raise ValueError('Database exceeds the 8 GiB restore limit')
             digest = hashlib.sha256()
             with snapshot.open('rb') as raw:
                 for block in iter(lambda: raw.read(1024 * 1024), b''):
@@ -5123,6 +5228,8 @@ def make_library_backup():
             with zipfile.ZipFile(destination, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as archive:
                 archive.writestr('manifest.json', json.dumps(manifest, separators=(',',':')))
                 archive.write(snapshot, 'activities.sqlite3')
+            if Path(destination).stat().st_size > MAX_UPLOAD:
+                raise ValueError('Backup exceeds the 8 GiB restore limit')
             with zipfile.ZipFile(destination) as archive:
                 if archive.testzip() is not None:
                     raise ValueError('Library backup ZIP did not pass its integrity check')
@@ -5159,7 +5266,10 @@ def inspect_library_backup(path):
                     output.write(block)
                 output.flush()
                 os.fsync(output.fileno())
-        if metadata.get('database_sha256') and not hmac.compare_digest(str(metadata['database_sha256']), digest.hexdigest()):
+        checksum=metadata.get('database_sha256')
+        if not isinstance(checksum,str) or not re.fullmatch(r'[a-fA-F0-9]{64}',checksum):
+            raise ValueError('Backup manifest is missing a valid database checksum')
+        if not hmac.compare_digest(checksum.lower(),digest.hexdigest()):
             raise ValueError('Backup database checksum does not match')
         with closing(sqlite3.connect(str(snapshot), timeout=40)) as check:
             if check.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
@@ -5167,8 +5277,12 @@ def inspect_library_backup(path):
             tables = {row[0] for row in check.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if not {'activities', 'app_settings'}.issubset(tables):
                 raise ValueError('Backup is missing required activity tables')
+            for table,required in (('activities',{'id','unique_key','name','filename','sport','day','coordinates','distance_m','point_count','west','south','east','north'}),('app_settings',{'key','value'})):
+                columns={row[1] for row in check.execute('PRAGMA table_info('+table+')')}
+                if not required <= columns:
+                    raise ValueError('Backup has incompatible '+table+' columns')
             count = check.execute('SELECT COUNT(*) FROM activities').fetchone()[0]
-            if not isinstance(metadata.get('activities'), int) or metadata['activities'] != count:
+            if type(metadata.get('activities')) is not int or metadata['activities'] != count:
                 raise ValueError('Backup activity count does not match its manifest')
         success = True
         return snapshot, count
@@ -9141,7 +9255,7 @@ main#map .attribution{top:auto!important;bottom:8px!important;right:10px!importa
   </div>
  </div>
 </dialog>
-<dialog id="sourceReviewDialog" class="lh-source-dialog" aria-labelledby="sourceReviewTitle"><div class="dialog-head"><div><h2 id="sourceReviewTitle">Data source priorities</h2><p class="muted">Choose your preferred source for each measurement. One setting applies across your library and future imports.</p></div><button id="closeSourceReview" type="button">Close</button></div><div id="sourceReviewList" class="lh-source-review-list"></div><div id="sourceReviewStatus" role="status" aria-live="polite" class="muted"></div></dialog><dialog id="activityEditDialog" class="v122-review-dialog" aria-labelledby="editActivityTitle"><div class="dialog-head"><div><h2 id="editActivityTitle">Edit activity details</h2><p class="muted">Local corrections to names, gear and summary measurements. Raw FIT, GPX and TCX files are not changed.</p></div><button type="button" id="closeActivityEdit">Close</button></div><form id="activityEditForm"><div class="v122-edit-fields"><label>Name<input id="editRideName" maxlength="300" required></label><label>Activity type<input id="editRideSport" maxlength="80" required></label><label>Date<input id="editRideDate" type="date"></label><label>Known bike / gear<select id="editRideBikeSelect"><option value="">Choose from your library or enter a name</option></select></label><label>Bike / gear name<input id="editRideBike" maxlength="160" placeholder="e.g. Road bike"></label><label>Gear ID (optional)<input id="editRideGearId" maxlength="120"></label><label>Summary distance (km)<input id="editRideDistance" type="number" min="0" max="20000" step="any" placeholder="Not recorded"></label><label>Moving time (minutes)<input id="editRideMoving" type="number" min="0" max="1666666" step="any" placeholder="Not recorded"></label><label>Elapsed time (minutes)<input id="editRideElapsed" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Average speed (km/h)<input id="editRideAvgSpeed" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Maximum speed (km/h)<input id="editRideMaxSpeed" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Climbing (m)<input id="editRideElevation" type="number" min="0" max="1000000" step="any" placeholder="Not recorded"></label><label>Average heart rate (bpm)<input id="editRideHeartRate" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Average power (W)<input id="editRidePower" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Average cadence (rpm)<input id="editRideCadence" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Calories (kcal)<input id="editRideCalories" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Device average temperature (°C)<input id="editRideTemp" type="number" step="any" placeholder="Not recorded"></label><label>Device maximum temperature (°C)<input id="editRideMaxTemp" type="number" step="any" placeholder="Not recorded"></label><label>Weather temperature (°C)<input id="editRideWeatherTemp" type="number" step="any" placeholder="Not recorded"></label><label>Wind speed (km/h)<input id="editRideWind" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Wind gust (km/h)<input id="editRideGust" type="number" min="0" step="any" placeholder="Not recorded"></label></div><section class="v122-speed-review"><div><strong>Review speed estimates</strong><p class="muted">Calculate an average from corrected distance and moving time; inspect GPS samples, elevation changes and similar routes before accepting a possible maximum speed. Recorded telemetry is never rewritten.</p></div><button type="button" id="reviewSpeedEstimate">Analyze speeds</button><div id="speedEstimateStatus" role="status" aria-live="polite"></div><button type="button" id="useSpeedEstimate" hidden>Fill suggested speed fields</button></section><p class="muted">Summary corrections affect library statistics. They do not rewrite the GPS positions, timestamps, device telemetry, or original source files. Original values are kept for restoring.</p><div class="v122-edit-actions"><button id="restoreActivityEdit" type="button" disabled>Restore original details</button><button id="saveActivityEdit" class="primary" type="submit">Save activity</button></div><div id="activityEditStatus" class="muted" role="status" aria-live="polite"></div></form></dialog><dialog id="routeRepairDialog" class="v122-review-dialog" aria-labelledby="routeRepairTitle"><div class="dialog-head"><div><h2 id="routeRepairTitle">Experimental GPS spike repair</h2><p class="muted">Review a proposed route change before applying. No automatic route edits.</p></div><button type="button" id="closeRouteRepair">Close</button></div><p id="routeRepairStatus" role="status" aria-live="polite">Checking GPS track and timestamped samples…</p><canvas id="routeRepairCanvas" width="900" height="270" role="img" aria-label="Comparison of original GPS route in pink and proposed GPS route in green"></canvas><div class="v122-repair-legend"><span>● Original track</span><span>● Proposed track</span></div><div id="routeRepairSummary" class="muted"></div><div id="routeRepairCandidates" class="v122-repair-candidates"></div><div class="v122-edit-actions"><button id="restoreRouteRepair" type="button" hidden>Restore original GPS route</button><button id="applyRouteRepair" type="button" class="primary" disabled>Apply selected repairs</button></div><p class="muted">This conservative detector requires timestamped GPS measurements and proposes only isolated, implausibly fast excursions. Genuine out-and-back routes and larger GPS errors may require manual source-data correction. The original coordinates and telemetry are retained in your local database for restoration; source FIT files are never changed.</p></dialog><dialog id="flyoverDialog" aria-labelledby="flyoverTitle"><div class="flyover-shell"><div class="flyover-top"><div class="flyover-heading"><h2 id="flyoverTitle">3D Flyover</h2><p id="flyoverSubline">Activity replay</p></div><div id="flyoverTerrainBadge" role="status" aria-live="polite">Loading 3D scene…</div><button type="button" id="flyoverClose" aria-label="Close 3D flyover">Back to preview</button></div><div id="flyoverViewport" aria-label="Interactive 3D terrain with a recorded GPS route"></div><div class="flyover-controls"><div class="flyover-actions"><button type="button" id="flyoverPlay" disabled>Play flyover</button><button type="button" id="flyoverFollow" aria-pressed="true">Following rider</button><label>Playback speed <select id="flyoverSpeedControl" aria-label="Flyover playback speed"><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label><label>Surface <select id="flyoverSurface" aria-label="Flyover terrain surface"><option value="relief" selected>3D scenery + satellite</option><option value="satellite">Flat satellite · reference</option></select></label><label>Terrain relief <select id="flyoverRelief" aria-label="Flyover terrain relief"><option value="1">Natural · 1×</option><option value="2.6" selected>Enhanced · 2.6×</option></select></label><label>Camera <select id="flyoverCameraMode" aria-label="Flyover camera view"><option value="scenic" selected>Cinematic · aerial</option><option value="closer">Closer · rider</option></select></label></div><input id="flyoverProgress" type="range" min="0" max="1000" step="1" value="0" disabled aria-label="Scrub 3D activity replay"><div class="flyover-times"><span>Start</span><span id="flyoverPercent">0%</span><span>Finish</span></div><div class="flyover-metrics"><div><span>Distance along route</span><strong id="flyoverDistance">—</strong></div><div><span id="flyoverClockLabel">Recording time</span><strong id="flyoverClock">—</strong></div><div><span>Speed</span><strong id="flyoverSpeed">—</strong></div><div><span>Elevation</span><strong id="flyoverElevation">—</strong></div><div><span>Heart rate</span><strong id="flyoverHeart">—</strong></div><div><span>Cadence</span><strong id="flyoverCadence">—</strong></div><div><span>Power</span><strong id="flyoverPower">—</strong></div><div><span>Temperature</span><strong id="flyoverTemp">—</strong></div></div><p class="flyover-disclosure">Flyover loads MapLibre, satellite imagery, elevation tiles and optional OpenStreetMap-based 3D building tiles on demand. Providers can see your IP address and viewed map area; your activity library is not uploaded.</p><div id="flyoverStatus" role="status" aria-live="polite"></div></div></div></dialog><dialog id="welcomeDialog" aria-labelledby="welcomeTitle"><div class="welcome-icon" aria-hidden="true">✦</div><h2 id="welcomeTitle">Welcome to LibreHeatmaps</h2><p>Your own GPS heatmaps and activity history, on your computer. Get started by importing a complete Strava or Garmin account ZIP (no extraction needed) or individual FIT, GPX, or TCX tracks.</p><div class="welcome-steps"><strong>Have a Strava account?</strong><span>Strava → Settings → My Account → Download My Account → Get Started. Select the entire downloaded ZIP here when it arrives—do not extract it or select the activity files individually.</span><strong>Have a Garmin account?</strong><span>Select your complete Garmin account export ZIP as downloaded. LibreHeatmaps also reads FIT tracks stored inside its nested ZIP files.</span></div><p class="welcome-privacy">Your GPS data stays on this device. Online map backgrounds request map tiles from external providers.</p><div class="welcome-actions"><button id="welcomeLater" type="button">Explore first</button><button id="welcomeImport" type="button" class="primary">Import my GPS data</button></div></dialog><dialog id="settingsDialog"><div class="dialog-head"><div class="settings-dialog-brand"><img alt="" aria-hidden="true" height="44" src="/logo.png" width="44"/><div><h2>Settings</h2><div class="muted">Customize the map and manage locally stored activity data</div></div></div><button aria-label="Close settings" class="settings-close" id="closeSettings" title="Close settings" type="button">×</button></div><div class="settings-layout"><nav class="settings-nav" id="settingsCategories" role="tablist" aria-label="Settings sections" aria-orientation="vertical"><div class="settings-nav-caption">PREFERENCES</div><button class="settings-category" type="button" id="settingsTab-appearance" data-settings-category="appearance" role="tab" aria-controls="settingsPanel-appearance" aria-selected="true" tabindex="0"><strong>Appearance</strong><small>Map & display</small></button><button class="settings-category" type="button" id="settingsTab-imports" data-settings-category="imports" role="tab" aria-controls="settingsPanel-imports" aria-selected="false" tabindex="-1"><strong>Imports & connections</strong><small>Files, Garmin & Strava</small></button><button class="settings-category" type="button" id="settingsTab-insights" data-settings-category="insights" role="tab" aria-controls="settingsPanel-insights" aria-selected="false" tabindex="-1"><strong>Insights</strong><small>Statistics & insights</small></button><button class="settings-category" type="button" id="settingsTab-library" data-settings-category="library" role="tab" aria-controls="settingsPanel-library" aria-selected="false" tabindex="-1"><strong>Library & backups</strong><small>Local library & backups</small></button><button class="settings-category" type="button" id="settingsTab-updates" data-settings-category="updates" role="tab" aria-controls="settingsPanel-updates" aria-selected="false" tabindex="-1"><strong>Updates</strong><small>Software updates</small></button><div class="lh-about-rail-separator" aria-hidden="true"></div><button class="settings-category lh-about-tab" type="button" id="settingsTab-about" data-settings-category="about" role="tab" aria-controls="settingsPanel-about" aria-selected="false" tabindex="-1"><strong>About LibreHeatmaps</strong><small>Our story & values</small></button></nav><div class="settings-panels" id="settingsPanels"><div class="settings-panel" id="settingsPanel-appearance" role="tabpanel" aria-labelledby="settingsTab-appearance" data-settings-panel="appearance"><div class="settings-panel-head"><p class="settings-kicker">Map & display</p><h2>Appearance</h2><p>Choose units, map backgrounds and heatmap colors</p></div><section class="settings-section"><h2>Appearance</h2><div class="field"><label for="settingsActivityFocus">Activity focus</label><select id="settingsActivityFocus"><option value="cycling">Cycling · default</option><option value="foot">Running &amp; walking</option><option value="all">All GPS activities</option></select><small>Switch between cycling, running/walking and all activities. This changes visible data and terminology, never original files. Also available in the sidebar.</small></div><div class="field"><label for="settingsUnits">Display units</label><select id="settingsUnits"><option value="mi">Miles, mph, feet and °F</option><option value="km">Kilometers, km/h, meters and °C</option></select></div><div class="field"><label for="palette">Heat color scale</label><select id="palette"><option value="classic">Purple → red → orange → white</option><option value="ember">Ember · red → orange → gold</option><option value="violet">Violet · purple → magenta → white</option><option value="ocean">Ocean · blue → cyan → white</option><option value="forest">Forest · teal → lime → yellow</option></select><div aria-label="Selected heat scale preview" class="palette-preview" id="palettePreview" role="img"></div><div class="palette-ends"><span>Less traveled</span><span>More traveled</span></div></div><div class="field"><label for="defaultMap">Default map background</label><select id="defaultMap"><option value="dark">Dark</option><option value="light">Light</option><option value="satellite">Satellite</option></select></div><p class="muted settings-note">Changes can be previewed immediately and saved to your local data folder. Close without saving to discard them. Online map tiles can be disabled in Map view at any time.</p><button id="resetAppearance">Restore appearance defaults</button></section></div><div class="settings-panel" id="settingsPanel-imports" role="tabpanel" aria-labelledby="settingsTab-imports" data-settings-panel="imports" hidden><div class="settings-panel-head"><p class="settings-kicker">Files & connected accounts</p><h2>Imports & connections</h2><p>Automatic file imports, Garmin and Strava GPX</p></div><section class="settings-section" id="fileImportSettings"><h2>File imports</h2><p class="muted settings-note">Use the top-left Import button or drag-and-drop for manual files. Automatic imports and account connections are optional.</p><div class="settings-watch"><h3>Your automatic import folder</h3><p class="muted settings-note">Choose any existing local or network folder. New FIT, GPX, TCX, KML, KMZ, GeoJSON, coordinate CSV and recognized .gps files import on startup and about every 15 seconds while open. Nothing is moved or deleted; subfolders are not scanned. Leave blank to disable.</p><label for="watchFolder">Watched activity folder</label><input autocomplete="off" id="watchFolder" placeholder="Leave blank to turn automatic import off" spellcheck="false" type="text"/><div class="settings-actions"><div><small id="watchStatus" role="status">Automatic import is off.</small></div><button id="watchBrowse" type="button">Choose folder…</button><button id="watchRescan" type="button">Scan now</button></div></div><div class="settings-watch garmin-cloud-panel"><h3>Garmin wireless activity sync</h3><p class="muted settings-note">Wirelessly import original FIT recordings through Garmin Connect using your Personal API key. Checks run at startup, on your chosen timer, or with Sync now. If you select a watched folder, downloaded originals can also be saved there. Garmin Connect—not your PC—receives the Edge's Wi-Fi uploads.</p><p class="muted settings-note"><a href="https://connect.garmin.com/" rel="noopener noreferrer" target="_blank">Open Garmin Connect to create a Personal API key</a> · <a href="https://developer.garmin.com/gc-developer-program/personal/personal-faq/" rel="noopener noreferrer" target="_blank">Garmin's setup instructions</a></p><label for="garminPersonalKey">Personal API key (only needed when connecting or replacing it)</label><input autocomplete="new-password" id="garminPersonalKey" placeholder="Paste your personal Garmin API key" spellcheck="false" type="password"/><div class="settings-actions"><div><small aria-live="polite" id="garminPersonalStatus" role="status">Wireless sync is not connected.</small></div><button id="garminPersonalConnect" type="button">Connect Garmin</button><button id="garminPersonalSync" type="button">Sync now</button><button id="garminPersonalDisconnect" type="button">Disconnect</button></div><div class="settings-actions"><div><strong>Import complete Garmin history</strong><small>For older rides beyond your chosen recent-activity limit. Reviews 50 activities per batch, waits between batches, and resumes after restarting LibreHeatmaps. Original recordings and saved settings are preserved.</small><small id="garminHistoryStatus" role="status" aria-live="polite">Not started</small></div><button id="garminHistoryStart" type="button">Import full history</button><button id="garminHistoryPause" type="button" disabled>Pause</button></div><div class="settings-actions"><div><strong>Automatic Garmin checks</strong><small>Pause scheduled checks without disconnecting your account or deleting activities. Manual Sync now remains available. Pausing also suspends automatic full-history progress until re-enabled.</small></div><label class="anomaly-setting"><input id="garminAutoSyncEnabled" type="checkbox" checked/><span>Enabled</span></label></div><div class="field"><label for="garminSyncPreset">Automatic Garmin sync interval</label><select id="garminSyncPreset"><option value="15">Every 15 minutes</option><option value="30">Every 30 minutes</option><option selected="" value="60">Every hour · default</option><option value="120">Every 2 hours</option><option value="240">Every 4 hours</option><option value="custom">Custom interval…</option></select><label for="garminSyncCustom" hidden="" id="garminSyncCustomLabel">Custom interval (minutes, 15–1440)</label><input hidden="" id="garminSyncCustom" max="1440" min="15" step="1" type="number" value="60"/><small>Checks on startup, at this interval, and on demand. Save settings to apply.</small></div><div class="field"><label for="garminRecentCount">Recent Garmin activities to check (1–100)</label><input id="garminRecentCount" type="number" min="1" max="100" step="1" value="25" inputmode="numeric"/><small>Default 25, maximum 100 per scheduled recent check. Garmin may return fewer than requested. This does not scan your full account; use Import full history below for older recordings. Continuous history import resumes after restarts.</small></div><p class="muted settings-note">Requires Garmin Connect and internet access. Disconnect deletes the local key; revoke it in Garmin Connect to invalidate it remotely.</p></div><div class="garmin-usb-panel"><strong>Garmin via USB</strong><p class="muted">Connect your Edge using a USB data cable. Find saved FIT rides, copy them into your local archive, and import—without Garmin Connect or Strava.</p><button id="garminScan" type="button">Find connected Garmin</button><div hidden="" id="garminUsbFound"><label for="garminUsbDevice">Connected device</label><select id="garminUsbDevice"></select><button class="primary full" id="garminUsbImport" type="button">Copy &amp; import FIT rides</button></div><button id="garminOpenArchive" type="button">Open local FIT archive</button><div aria-live="polite" class="muted" id="garminUsbStatus" role="status">USB mass-storage Garmin devices only. Recordings on the device are never deleted.</div></div><div class="settings-watch strava-sync-panel" id="stravaSettings"><h3>Strava GPX sync · no developer API</h3><p class="muted settings-note">Import a Strava history ZIP once, then check the latest 25 activities by default (configurable from 1 to 50) for missing GPX routes. Automatic checks require a separate one-time browser sign-in. This is unofficial website automation, prohibited by Strava's terms and subject to interruption; use only if you accept that limitation.</p><label class="toggle" for="stravaTerms"><input id="stravaTerms" type="checkbox"/> I understand this uses an unofficial Strava website workflow and may be restricted by Strava's terms.</label><div class="settings-actions"><div><strong>Experimental automatic GPX sync · separate sign-in</strong><small>Sign in through the dedicated browser profile. Your existing browser cookies and passwords are not copied.</small><small>The session survives application updates while valid. Reconnect if Strava expires it.</small><small id="stravaBrowserStatus" role="status">Disconnected. Automated sync requires a separate one-time sign-in.</small></div><button id="stravaBrowserConnect" type="button">Sign in for auto-sync</button><button id="stravaBrowserSync" type="button">Sync now</button><button id="stravaBrowserDisconnect" type="button">Disconnect &amp; delete session</button></div><div class="settings-actions"><div><strong>Automatic Strava checks</strong><small>Pause scheduled checks without disconnecting your account or deleting activities. Manual Sync now remains available.</small></div><label class="anomaly-setting"><input id="stravaAutoSyncEnabled" type="checkbox" checked/><span>Enabled</span></label></div><div class="field"><label for="stravaSyncPreset">Automatic Strava GPX sync interval</label><select id="stravaSyncPreset"><option value="15">Every 15 minutes</option><option value="30">Every 30 minutes</option><option value="60" selected>Every hour · default</option><option value="120">Every 2 hours</option><option value="240">Every 4 hours</option><option value="custom">Custom interval…</option></select><label id="stravaSyncCustomLabel" for="stravaSyncCustom" hidden>Custom interval (minutes, 15–1440)</label><input id="stravaSyncCustom" type="number" min="15" max="1440" step="1" value="60" hidden/><small>Checks on startup, at this interval, and on demand. The newest 25 rides are checked by default; choose 1–50 below. Save settings to apply.</small></div><div class="field"><label for="stravaRecentCount">Recent Strava rides to check (1–50)</label><input id="stravaRecentCount" type="number" min="1" max="50" step="1" value="25" inputmode="numeric"/><small>Default 25. Only missing rides are downloaded; this does not change your saved history.</small></div><p class="muted settings-note">Disconnect deletes the local browser session, not your imported activities. Official Strava OAuth/API access is not part of this connection.</p></div></section></div><div class="settings-panel" id="settingsPanel-insights" role="tabpanel" aria-labelledby="settingsTab-insights" data-settings-panel="insights" hidden><div class="settings-panel-head"><p class="settings-kicker">Statistics & insights</p><h2>Insights</h2><p>Speed filtering and recorded activity measurements</p></div><section class="settings-section"><h2>Statistics &amp; data quality</h2><div class="settings-actions"><div><strong>Custom cycling speed filter</strong><small>Exclude unusually fast rides from speed charts using your chosen limit. Default: 50 mph (80.5 km/h). Routes and ride totals stay unchanged.</small></div><label class="anomaly-setting"><input id="filterSpeedAnomalies" type="checkbox"/><span>Enable filter</span></label></div><div class="field"><label for="speedThreshold">Maximum cycling speed</label><div class="speed-threshold-control"><input aria-describedby="speedThresholdUnit speedThresholdHint" id="speedThreshold" inputmode="decimal" max="200" min="5" step="0.1" type="number" value="50"/><span class="speed-threshold-suffix" id="speedThresholdUnit">mph</span></div><small id="speedThresholdHint">Only affects speed statistics when enabled; units follow your display preference.</small></div><div class="settings-actions smart-filter-row"><div><strong>Experimental · Detect unusual speeds</strong><small>Find exceptional speed outliers compared with similar rides. Works best with 12+ activities; review genuine fast rides before excluding them.</small></div><label class="anomaly-setting"><input id="filterSpeedSmart" type="checkbox"/><span>Enable anomaly filter</span></label></div><p class="muted settings-note" id="anomalyStatus">Both filters are optional and off by default. Your original activities, routes and non-speed totals are never changed.</p><div class="settings-actions"><div><strong>Review flagged rides</strong><small>Review flagged rides and approve genuine performances.</small><small aria-live="polite" class="anomaly-review-count" id="anomalyReviewCount" role="status">Checking saved filters…</small></div><button id="openSpeedReview" type="button">Review anomalies</button></div></section><section class="settings-section"><h2>Garmin &amp; advanced activity data</h2><div class="settings-actions"><div><strong>Show advanced activity insights</strong><small>Show available cadence, power, heart-rate, calories and weather measurements in Statistics and activity previews. Reimporting source FIT/ZIP files can enrich older rides.</small></div><label class="anomaly-setting"><input id="advancedData" type="checkbox"/><span>Enable advanced insights</span></label></div><p class="muted settings-note">Available values come from imported files. Missing values are not estimated.</p></section></div><div class="settings-panel" id="settingsPanel-library" role="tabpanel" aria-labelledby="settingsTab-library" data-settings-panel="library" hidden><div class="settings-panel-head"><p class="settings-kicker">Local library & backups</p><h2>Library & backups</h2><p>Storage, duplicates, backup and restore</p></div><section class="settings-section"><h2>Local data &amp; cache</h2><p class="muted settings-note">Your SQLite activity library stays local. Original source files are not modified by these tools.</p><div class="settings-actions"><div><strong>Refresh rendered map data</strong><small>Discard temporary map calculations and reload the current view. Imported activities remain untouched.</small></div><button id="clearViewCache">Refresh map cache</button></div><section class="v121-duplicates"><h3>Review possible duplicate recordings</h3><p class="muted settings-note">Run an optional, strict comparison of previously imported activities. Nothing is removed automatically. For combined Garmin/Strava recordings, your library-wide source rules decide which source supplies each available field. For separate strict duplicate pairs, you can still archive and restore either recording. Original FIT/GPX files are never deleted.</p><div class="settings-actions lh-source-settings-entry"><div><strong>Choose Garmin, Strava or file measurements</strong><small>Set library-wide preferences for distance, time, elevation, sensors and route data. Configure once; apply to every matching activity.</small></div><button type="button" id="openLibrarySources">Review data sources</button></div><div class="settings-actions"><div><strong>Find existing duplicates</strong><small>This scan runs only when requested and does not change map loading or your data.</small></div><button id="scanDuplicates" type="button">Scan library</button></div><div aria-live="polite" class="muted" id="duplicateStatus" role="status"></div><div class="v121-duplicate-list" id="duplicatePairs"></div><div class="v121-duplicate-list" id="duplicateArchive"></div></section><details class="settings-subdetails settings-danger"><summary>Delete activity data</summary><div class="settings-actions danger-block"><div><strong>Delete all imported activities</strong><small>Delete only LibreHeatmaps activity records, statistics and import history. Original FIT/GPX files, watched folders, saved account sessions and settings are retained. Connected accounts may reimport missing rides.</small></div><button class="danger" id="clearActivities">Delete local activity data</button></div></details><details class="settings-subdetails settings-storage"><summary>Local data location</summary><div class="local-storage"><strong>Local data location</strong><div class="path-label">Data folder</div><code id="dataFolder">Loading…</code><div class="path-label">SQLite database</div><code id="dataFile">Loading…</code><div class="settings-actions"><div><strong>Open local data folder</strong><small>View your database and diagnostic log in your file manager. Your original exports are never moved or deleted by this control.</small></div><button id="openDataFolder">Open folder</button></div></div></details></section><section class="settings-section"><h2>Portable library</h2><p class="muted settings-note">Library backups contain the original GPS locations and telemetry. Keep backups and exported routes private unless you intend to share those locations.</p><div class="settings-actions"><div><strong>Portable library backup</strong><small>Download a self-contained ZIP of the local SQLite library and settings. Original downloaded FIT/GPX/Strava ZIP files are not included.</small></div><button id="backupLibrary" type="button">Download backup ZIP</button></div><div class="settings-actions"><div><strong>Verify a downloaded backup</strong><small>Check ZIP integrity, database health, and activity count without changing your library. Verify the saved file before clearing activities.</small></div><button id="verifyLibrary" type="button">Verify backup ZIP</button><input accept=".zip" hidden="" id="verifyLibraryFile" type="file"/></div><div class="settings-actions"><div><strong>Restore a library</strong><small>Replace the current local library with a verified LibreHeatmaps backup. Create a backup first; this operation requires confirmation.</small></div><button id="restoreLibrary" type="button">Restore from ZIP</button><input accept=".zip" hidden="" id="restoreLibraryFile" type="file"/></div><div class="muted" id="libraryStatus" role="status"></div></section></div><div class="settings-panel" id="settingsPanel-updates" role="tabpanel" aria-labelledby="settingsTab-updates" data-settings-panel="updates" hidden><div class="settings-panel-head"><p class="settings-kicker">Software updates</p><h2>Updates</h2><p>Check and install verified LibreHeatmaps releases</p></div><section class="settings-section"><h2>Software update</h2><p class="muted settings-note">Current version: <strong id="installedVersion">1.3.3</strong>. LibreHeatmaps checks GitHub in the background after opening and periodically while active. Settings also offers a manual refresh. Only release metadata is requested; activity data stays local. Downloads are SHA-256 verified before installation.</p><div class="settings-actions"><div><strong>Available releases</strong><small>New versions are checked automatically in the background. Refresh manually at any time. Your GPS data is never sent to GitHub.</small></div><button id="checkUpdate">Check for updates</button></div><div class="settings-actions"><div><strong id="updateInstallHeading">Install a verified release</strong><small id="updateInstallHelp">Previous app files are saved together in a dated ZIP inside LibreHeatmaps-backups. Imported activities stay untouched. Restart after updating.</small></div><button disabled="" id="installUpdate">Install update</button></div><div aria-live="polite" class="settings-status" id="updateStatus" role="status"></div><a hidden="" href="https://github.com/Gubna-Tech" id="releaseLink" rel="noreferrer noopener" target="_blank">View release on GitHub</a></section></div><div class="settings-panel" id="settingsPanel-about" role="tabpanel" aria-labelledby="settingsTab-about" data-settings-panel="about" hidden>
+<dialog id="sourceReviewDialog" class="lh-source-dialog" aria-labelledby="sourceReviewTitle"><div class="dialog-head"><div><h2 id="sourceReviewTitle">Data source priorities</h2><p class="muted">Choose your preferred source for each measurement. One setting applies across your library and future imports.</p></div><button id="closeSourceReview" type="button">Close</button></div><div id="sourceReviewList" class="lh-source-review-list"></div><div id="sourceReviewStatus" role="status" aria-live="polite" class="muted"></div></dialog><dialog id="activityEditDialog" class="v122-review-dialog" aria-labelledby="editActivityTitle"><div class="dialog-head"><div><h2 id="editActivityTitle">Edit activity details</h2><p class="muted">Local corrections to names, gear and summary measurements. Raw FIT, GPX and TCX files are not changed.</p></div><button type="button" id="closeActivityEdit">Close</button></div><form id="activityEditForm"><div class="v122-edit-fields"><label>Name<input id="editRideName" maxlength="300" required></label><label>Activity type<input id="editRideSport" maxlength="80" required></label><label>Date<input id="editRideDate" type="date"></label><label>Known bike / gear<select id="editRideBikeSelect"><option value="">Choose from your library or enter a name</option></select></label><label>Bike / gear name<input id="editRideBike" maxlength="160" placeholder="e.g. Road bike"></label><label>Gear ID (optional)<input id="editRideGearId" maxlength="120"></label><label>Summary distance (km)<input id="editRideDistance" type="number" min="0" max="20000" step="any" placeholder="Not recorded"></label><label>Moving time (minutes)<input id="editRideMoving" type="number" min="0" max="1666666" step="any" placeholder="Not recorded"></label><label>Elapsed time (minutes)<input id="editRideElapsed" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Average speed (km/h)<input id="editRideAvgSpeed" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Maximum speed (km/h)<input id="editRideMaxSpeed" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Climbing (m)<input id="editRideElevation" type="number" min="0" max="1000000" step="any" placeholder="Not recorded"></label><label>Average heart rate (bpm)<input id="editRideHeartRate" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Average power (W)<input id="editRidePower" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Average cadence (rpm)<input id="editRideCadence" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Calories (kcal)<input id="editRideCalories" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Device average temperature (°C)<input id="editRideTemp" type="number" step="any" placeholder="Not recorded"></label><label>Device maximum temperature (°C)<input id="editRideMaxTemp" type="number" step="any" placeholder="Not recorded"></label><label>Weather temperature (°C)<input id="editRideWeatherTemp" type="number" step="any" placeholder="Not recorded"></label><label>Wind speed (km/h)<input id="editRideWind" type="number" min="0" step="any" placeholder="Not recorded"></label><label>Wind gust (km/h)<input id="editRideGust" type="number" min="0" step="any" placeholder="Not recorded"></label></div><section class="v122-speed-review"><div><strong>Review speed estimates</strong><p class="muted">Calculate an average from corrected distance and moving time; inspect GPS samples, elevation changes and similar routes before accepting a possible maximum speed. Recorded telemetry is never rewritten.</p></div><button type="button" id="reviewSpeedEstimate">Analyze speeds</button><div id="speedEstimateStatus" role="status" aria-live="polite"></div><button type="button" id="useSpeedEstimate" hidden>Fill suggested speed fields</button></section><p class="muted">Summary corrections affect library statistics. They do not rewrite the GPS positions, timestamps, device telemetry, or original source files. Original values are kept for restoring.</p><div class="v122-edit-actions"><button id="restoreActivityEdit" type="button" disabled>Restore original details</button><button id="saveActivityEdit" class="primary" type="submit">Save activity</button></div><div id="activityEditStatus" class="muted" role="status" aria-live="polite"></div></form></dialog><dialog id="routeRepairDialog" class="v122-review-dialog" aria-labelledby="routeRepairTitle"><div class="dialog-head"><div><h2 id="routeRepairTitle">Experimental GPS spike repair</h2><p class="muted">Review a proposed route change before applying. No automatic route edits.</p></div><button type="button" id="closeRouteRepair">Close</button></div><p id="routeRepairStatus" role="status" aria-live="polite">Checking GPS track and timestamped samples…</p><canvas id="routeRepairCanvas" width="900" height="270" role="img" aria-label="Comparison of original GPS route in pink and proposed GPS route in green"></canvas><div class="v122-repair-legend"><span>● Original track</span><span>● Proposed track</span></div><div id="routeRepairSummary" class="muted"></div><div id="routeRepairCandidates" class="v122-repair-candidates"></div><div class="v122-edit-actions"><button id="restoreRouteRepair" type="button" hidden>Restore original GPS route</button><button id="applyRouteRepair" type="button" class="primary" disabled>Apply selected repairs</button></div><p class="muted">This conservative detector requires timestamped GPS measurements and proposes only isolated, implausibly fast excursions. Genuine out-and-back routes and larger GPS errors may require manual source-data correction. The original coordinates and telemetry are retained in your local database for restoration; source FIT files are never changed.</p></dialog><dialog id="flyoverDialog" aria-labelledby="flyoverTitle"><div class="flyover-shell"><div class="flyover-top"><div class="flyover-heading"><h2 id="flyoverTitle">3D Flyover</h2><p id="flyoverSubline">Activity replay</p></div><div id="flyoverTerrainBadge" role="status" aria-live="polite">Loading 3D scene…</div><button type="button" id="flyoverClose" aria-label="Close 3D flyover">Back to preview</button></div><div id="flyoverViewport" aria-label="Interactive 3D terrain with a recorded GPS route"></div><div class="flyover-controls"><div class="flyover-actions"><button type="button" id="flyoverPlay" disabled>Play flyover</button><button type="button" id="flyoverFollow" aria-pressed="true">Following rider</button><label>Playback speed <select id="flyoverSpeedControl" aria-label="Flyover playback speed"><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label><label>Surface <select id="flyoverSurface" aria-label="Flyover terrain surface"><option value="relief" selected>3D scenery + satellite</option><option value="satellite">Flat satellite · reference</option></select></label><label>Terrain relief <select id="flyoverRelief" aria-label="Flyover terrain relief"><option value="1">Natural · 1×</option><option value="2.6" selected>Enhanced · 2.6×</option></select></label><label>Camera <select id="flyoverCameraMode" aria-label="Flyover camera view"><option value="scenic" selected>Cinematic · aerial</option><option value="closer">Closer · rider</option></select></label></div><input id="flyoverProgress" type="range" min="0" max="1000" step="1" value="0" disabled aria-label="Scrub 3D activity replay"><div class="flyover-times"><span>Start</span><span id="flyoverPercent">0%</span><span>Finish</span></div><div class="flyover-metrics"><div><span>Distance along route</span><strong id="flyoverDistance">—</strong></div><div><span id="flyoverClockLabel">Recording time</span><strong id="flyoverClock">—</strong></div><div><span>Speed</span><strong id="flyoverSpeed">—</strong></div><div><span>Elevation</span><strong id="flyoverElevation">—</strong></div><div><span>Heart rate</span><strong id="flyoverHeart">—</strong></div><div><span>Cadence</span><strong id="flyoverCadence">—</strong></div><div><span>Power</span><strong id="flyoverPower">—</strong></div><div><span>Temperature</span><strong id="flyoverTemp">—</strong></div></div><p class="flyover-disclosure">Flyover loads MapLibre, satellite imagery, elevation tiles and optional OpenStreetMap-based 3D building tiles on demand. Providers can see your IP address and viewed map area; your activity library is not uploaded.</p><div id="flyoverStatus" role="status" aria-live="polite"></div></div></div></dialog><dialog id="welcomeDialog" aria-labelledby="welcomeTitle"><div class="welcome-icon" aria-hidden="true">✦</div><h2 id="welcomeTitle">Welcome to LibreHeatmaps</h2><p>Your own GPS heatmaps and activity history, on your computer. Get started by importing a complete Strava or Garmin account ZIP (no extraction needed) or individual FIT, GPX, or TCX tracks.</p><div class="welcome-steps"><strong>Have a Strava account?</strong><span>Strava → Settings → My Account → Download My Account → Get Started. Select the entire downloaded ZIP here when it arrives—do not extract it or select the activity files individually.</span><strong>Have a Garmin account?</strong><span>Select your complete Garmin account export ZIP as downloaded. LibreHeatmaps also reads FIT tracks stored inside its nested ZIP files.</span></div><p class="welcome-privacy">Your GPS data stays on this device. Online map backgrounds request map tiles from external providers.</p><div class="welcome-actions"><button id="welcomeLater" type="button">Explore first</button><button id="welcomeImport" type="button" class="primary">Import my GPS data</button></div></dialog><dialog id="settingsDialog"><div class="dialog-head"><div class="settings-dialog-brand"><img alt="" aria-hidden="true" height="44" src="/logo.png" width="44"/><div><h2>Settings</h2><div class="muted">Customize the map and manage locally stored activity data</div></div></div><button aria-label="Close settings" class="settings-close" id="closeSettings" title="Close settings" type="button">×</button></div><div class="settings-layout"><nav class="settings-nav" id="settingsCategories" role="tablist" aria-label="Settings sections" aria-orientation="vertical"><div class="settings-nav-caption">PREFERENCES</div><button class="settings-category" type="button" id="settingsTab-appearance" data-settings-category="appearance" role="tab" aria-controls="settingsPanel-appearance" aria-selected="true" tabindex="0"><strong>Appearance</strong><small>Map & display</small></button><button class="settings-category" type="button" id="settingsTab-imports" data-settings-category="imports" role="tab" aria-controls="settingsPanel-imports" aria-selected="false" tabindex="-1"><strong>Imports & connections</strong><small>Files, Garmin & Strava</small></button><button class="settings-category" type="button" id="settingsTab-insights" data-settings-category="insights" role="tab" aria-controls="settingsPanel-insights" aria-selected="false" tabindex="-1"><strong>Insights</strong><small>Statistics & insights</small></button><button class="settings-category" type="button" id="settingsTab-library" data-settings-category="library" role="tab" aria-controls="settingsPanel-library" aria-selected="false" tabindex="-1"><strong>Library & backups</strong><small>Local library & backups</small></button><button class="settings-category" type="button" id="settingsTab-updates" data-settings-category="updates" role="tab" aria-controls="settingsPanel-updates" aria-selected="false" tabindex="-1"><strong>Updates</strong><small>Software updates</small></button><div class="lh-about-rail-separator" aria-hidden="true"></div><button class="settings-category lh-about-tab" type="button" id="settingsTab-about" data-settings-category="about" role="tab" aria-controls="settingsPanel-about" aria-selected="false" tabindex="-1"><strong>About LibreHeatmaps</strong><small>Our story & values</small></button></nav><div class="settings-panels" id="settingsPanels"><div class="settings-panel" id="settingsPanel-appearance" role="tabpanel" aria-labelledby="settingsTab-appearance" data-settings-panel="appearance"><div class="settings-panel-head"><p class="settings-kicker">Map & display</p><h2>Appearance</h2><p>Choose units, map backgrounds and heatmap colors</p></div><section class="settings-section"><h2>Appearance</h2><div class="field"><label for="settingsActivityFocus">Activity focus</label><select id="settingsActivityFocus"><option value="cycling">Cycling · default</option><option value="foot">Running &amp; walking</option><option value="all">All GPS activities</option></select><small>Switch between cycling, running/walking and all activities. This changes visible data and terminology, never original files. Also available in the sidebar.</small></div><div class="field"><label for="settingsUnits">Display units</label><select id="settingsUnits"><option value="mi">Miles, mph, feet and °F</option><option value="km">Kilometers, km/h, meters and °C</option></select></div><div class="field"><label for="palette">Heat color scale</label><select id="palette"><option value="classic">Purple → red → orange → white</option><option value="ember">Ember · red → orange → gold</option><option value="violet">Violet · purple → magenta → white</option><option value="ocean">Ocean · blue → cyan → white</option><option value="forest">Forest · teal → lime → yellow</option></select><div aria-label="Selected heat scale preview" class="palette-preview" id="palettePreview" role="img"></div><div class="palette-ends"><span>Less traveled</span><span>More traveled</span></div></div><div class="field"><label for="defaultMap">Default map background</label><select id="defaultMap"><option value="dark">Dark</option><option value="light">Light</option><option value="satellite">Satellite</option></select></div><p class="muted settings-note">Changes can be previewed immediately and saved to your local data folder. Close without saving to discard them. Online map tiles can be disabled in Map view at any time.</p><button id="resetAppearance">Restore appearance defaults</button></section></div><div class="settings-panel" id="settingsPanel-imports" role="tabpanel" aria-labelledby="settingsTab-imports" data-settings-panel="imports" hidden><div class="settings-panel-head"><p class="settings-kicker">Files & connected accounts</p><h2>Imports & connections</h2><p>Automatic file imports, Garmin and Strava GPX</p></div><section class="settings-section" id="fileImportSettings"><h2>File imports</h2><p class="muted settings-note">Use the top-left Import button or drag-and-drop for manual files. Automatic imports and account connections are optional.</p><div class="settings-watch"><h3>Your automatic import folder</h3><p class="muted settings-note">Choose any existing local or network folder. New FIT, GPX, TCX, KML, KMZ, GeoJSON, coordinate CSV and recognized .gps files import on startup and about every 15 seconds while open. Nothing is moved or deleted; subfolders are not scanned. Leave blank to disable.</p><label for="watchFolder">Watched activity folder</label><input autocomplete="off" id="watchFolder" placeholder="Leave blank to turn automatic import off" spellcheck="false" type="text"/><div class="settings-actions"><div><small id="watchStatus" role="status">Automatic import is off.</small></div><button id="watchBrowse" type="button">Choose folder…</button><button id="watchRescan" type="button">Scan now</button></div></div><div class="settings-watch garmin-cloud-panel"><h3>Garmin wireless activity sync</h3><p class="muted settings-note">Wirelessly import original FIT recordings through Garmin Connect using your Personal API key. Checks run at startup, on your chosen timer, or with Sync now. If you select a watched folder, downloaded originals can also be saved there. Garmin Connect—not your PC—receives the Edge's Wi-Fi uploads.</p><p class="muted settings-note"><a href="https://connect.garmin.com/" rel="noopener noreferrer" target="_blank">Open Garmin Connect to create a Personal API key</a> · <a href="https://developer.garmin.com/gc-developer-program/personal/personal-faq/" rel="noopener noreferrer" target="_blank">Garmin's setup instructions</a></p><label for="garminPersonalKey">Personal API key (only needed when connecting or replacing it)</label><input autocomplete="new-password" id="garminPersonalKey" placeholder="Paste your personal Garmin API key" spellcheck="false" type="password"/><div class="settings-actions"><div><small aria-live="polite" id="garminPersonalStatus" role="status">Wireless sync is not connected.</small></div><button id="garminPersonalConnect" type="button">Connect Garmin</button><button id="garminPersonalSync" type="button">Sync now</button><button id="garminPersonalDisconnect" type="button">Disconnect</button></div><div class="settings-actions"><div><strong>Import complete Garmin history</strong><small>For older rides beyond your chosen recent-activity limit. Reviews 50 activities per batch, waits between batches, and resumes after restarting LibreHeatmaps. Original recordings and saved settings are preserved.</small><small id="garminHistoryStatus" role="status" aria-live="polite">Not started</small></div><button id="garminHistoryStart" type="button">Import full history</button><button id="garminHistoryPause" type="button" disabled>Pause</button></div><div class="settings-actions"><div><strong>Automatic Garmin checks</strong><small>Pause scheduled checks without disconnecting your account or deleting activities. Manual Sync now remains available. Pausing also suspends automatic full-history progress until re-enabled.</small></div><label class="anomaly-setting"><input id="garminAutoSyncEnabled" type="checkbox" checked/><span>Enabled</span></label></div><div class="field"><label for="garminSyncPreset">Automatic Garmin sync interval</label><select id="garminSyncPreset"><option value="15">Every 15 minutes</option><option value="30">Every 30 minutes</option><option selected="" value="60">Every hour · default</option><option value="120">Every 2 hours</option><option value="240">Every 4 hours</option><option value="custom">Custom interval…</option></select><label for="garminSyncCustom" hidden="" id="garminSyncCustomLabel">Custom interval (minutes, 15–1440)</label><input hidden="" id="garminSyncCustom" max="1440" min="15" step="1" type="number" value="60"/><small>Checks on startup, at this interval, and on demand. Save settings to apply.</small></div><div class="field"><label for="garminRecentCount">Recent Garmin activities to check (1–100)</label><input id="garminRecentCount" type="number" min="1" max="100" step="1" value="25" inputmode="numeric"/><small>Default 25, maximum 100 per scheduled recent check. Garmin may return fewer than requested. This does not scan your full account; use Import full history below for older recordings. Continuous history import resumes after restarts.</small></div><p class="muted settings-note">Requires Garmin Connect and internet access. Disconnect deletes the local key; revoke it in Garmin Connect to invalidate it remotely.</p></div><div class="garmin-usb-panel"><strong>Garmin via USB</strong><p class="muted">Connect your Edge using a USB data cable. Find saved FIT rides, copy them into your local archive, and import—without Garmin Connect or Strava.</p><button id="garminScan" type="button">Find connected Garmin</button><div hidden="" id="garminUsbFound"><label for="garminUsbDevice">Connected device</label><select id="garminUsbDevice"></select><button class="primary full" id="garminUsbImport" type="button">Copy &amp; import FIT rides</button></div><button id="garminOpenArchive" type="button">Open local FIT archive</button><div aria-live="polite" class="muted" id="garminUsbStatus" role="status">USB mass-storage Garmin devices only. Recordings on the device are never deleted.</div></div><div class="settings-watch strava-sync-panel" id="stravaSettings"><h3>Strava GPX sync · no developer API</h3><p class="muted settings-note">Import a Strava history ZIP once, then check the latest 25 activities by default (configurable from 1 to 50) for missing GPX routes. Automatic checks require a separate one-time browser sign-in. This is unofficial website automation, prohibited by Strava's terms and subject to interruption; use only if you accept that limitation.</p><label class="toggle" for="stravaTerms"><input id="stravaTerms" type="checkbox"/> I understand this uses an unofficial Strava website workflow and may be restricted by Strava's terms.</label><div class="settings-actions"><div><strong>Experimental automatic GPX sync · separate sign-in</strong><small>Sign in through the dedicated browser profile. Your existing browser cookies and passwords are not copied.</small><small>The session survives application updates while valid. Reconnect if Strava expires it.</small><small id="stravaBrowserStatus" role="status">Disconnected. Automated sync requires a separate one-time sign-in.</small></div><button id="stravaBrowserConnect" type="button">Sign in for auto-sync</button><button id="stravaBrowserSync" type="button">Sync now</button><button id="stravaBrowserDisconnect" type="button">Disconnect &amp; delete session</button></div><div class="settings-actions"><div><strong>Automatic Strava checks</strong><small>Pause scheduled checks without disconnecting your account or deleting activities. Manual Sync now remains available.</small></div><label class="anomaly-setting"><input id="stravaAutoSyncEnabled" type="checkbox" checked/><span>Enabled</span></label></div><div class="field"><label for="stravaSyncPreset">Automatic Strava GPX sync interval</label><select id="stravaSyncPreset"><option value="15">Every 15 minutes</option><option value="30">Every 30 minutes</option><option value="60" selected>Every hour · default</option><option value="120">Every 2 hours</option><option value="240">Every 4 hours</option><option value="custom">Custom interval…</option></select><label id="stravaSyncCustomLabel" for="stravaSyncCustom" hidden>Custom interval (minutes, 15–1440)</label><input id="stravaSyncCustom" type="number" min="15" max="1440" step="1" value="60" hidden/><small>Checks on startup, at this interval, and on demand. The newest 25 rides are checked by default; choose 1–50 below. Save settings to apply.</small></div><div class="field"><label for="stravaRecentCount">Recent Strava rides to check (1–50)</label><input id="stravaRecentCount" type="number" min="1" max="50" step="1" value="25" inputmode="numeric"/><small>Default 25. Only missing rides are downloaded; this does not change your saved history.</small></div><p class="muted settings-note">Disconnect deletes the local browser session, not your imported activities. Official Strava OAuth/API access is not part of this connection.</p></div></section></div><div class="settings-panel" id="settingsPanel-insights" role="tabpanel" aria-labelledby="settingsTab-insights" data-settings-panel="insights" hidden><div class="settings-panel-head"><p class="settings-kicker">Statistics & insights</p><h2>Insights</h2><p>Speed filtering and recorded activity measurements</p></div><section class="settings-section"><h2>Statistics &amp; data quality</h2><div class="settings-actions"><div><strong>Custom cycling speed filter</strong><small>Exclude unusually fast rides from speed charts using your chosen limit. Default: 50 mph (80.5 km/h). Routes and ride totals stay unchanged.</small></div><label class="anomaly-setting"><input id="filterSpeedAnomalies" type="checkbox"/><span>Enable filter</span></label></div><div class="field"><label for="speedThreshold">Maximum cycling speed</label><div class="speed-threshold-control"><input aria-describedby="speedThresholdUnit speedThresholdHint" id="speedThreshold" inputmode="decimal" max="200" min="5" step="0.1" type="number" value="50"/><span class="speed-threshold-suffix" id="speedThresholdUnit">mph</span></div><small id="speedThresholdHint">Only affects speed statistics when enabled; units follow your display preference.</small></div><div class="settings-actions smart-filter-row"><div><strong>Experimental · Detect unusual speeds</strong><small>Find exceptional speed outliers compared with similar rides. Works best with 12+ activities; review genuine fast rides before excluding them.</small></div><label class="anomaly-setting"><input id="filterSpeedSmart" type="checkbox"/><span>Enable anomaly filter</span></label></div><p class="muted settings-note" id="anomalyStatus">Both filters are optional and off by default. Your original activities, routes and non-speed totals are never changed.</p><div class="settings-actions"><div><strong>Review flagged rides</strong><small>Review flagged rides and approve genuine performances.</small><small aria-live="polite" class="anomaly-review-count" id="anomalyReviewCount" role="status">Checking saved filters…</small></div><button id="openSpeedReview" type="button">Review anomalies</button></div></section><section class="settings-section"><h2>Garmin &amp; advanced activity data</h2><div class="settings-actions"><div><strong>Show advanced activity insights</strong><small>Show available cadence, power, heart-rate, calories and weather measurements in Statistics and activity previews. Reimporting source FIT/ZIP files can enrich older rides.</small></div><label class="anomaly-setting"><input id="advancedData" type="checkbox"/><span>Enable advanced insights</span></label></div><p class="muted settings-note">Available values come from imported files. Missing values are not estimated.</p></section></div><div class="settings-panel" id="settingsPanel-library" role="tabpanel" aria-labelledby="settingsTab-library" data-settings-panel="library" hidden><div class="settings-panel-head"><p class="settings-kicker">Local library & backups</p><h2>Library & backups</h2><p>Storage, duplicates, backup and restore</p></div><section class="settings-section"><h2>Local data &amp; cache</h2><p class="muted settings-note">Your SQLite activity library stays local. Original source files are not modified by these tools.</p><div class="settings-actions"><div><strong>Refresh rendered map data</strong><small>Discard temporary map calculations and reload the current view. Imported activities remain untouched.</small></div><button id="clearViewCache">Refresh map cache</button></div><section class="v121-duplicates"><h3>Review possible duplicate recordings</h3><p class="muted settings-note">Run an optional, strict comparison of previously imported activities. Nothing is removed automatically. For combined Garmin/Strava recordings, your library-wide source rules decide which source supplies each available field. For separate strict duplicate pairs, you can still archive and restore either recording. Original FIT/GPX files are never deleted.</p><div class="settings-actions lh-source-settings-entry"><div><strong>Choose Garmin, Strava or file measurements</strong><small>Set library-wide preferences for distance, time, elevation, sensors and route data. Configure once; apply to every matching activity.</small></div><button type="button" id="openLibrarySources">Review data sources</button></div><div class="settings-actions"><div><strong>Find existing duplicates</strong><small>This scan runs only when requested and does not change map loading or your data.</small></div><button id="scanDuplicates" type="button">Scan library</button></div><div aria-live="polite" class="muted" id="duplicateStatus" role="status"></div><div class="v121-duplicate-list" id="duplicatePairs"></div><div class="v121-duplicate-list" id="duplicateArchive"></div></section><details class="settings-subdetails settings-danger"><summary>Delete activity data</summary><div class="settings-actions danger-block"><div><strong>Delete all imported activities</strong><small>Delete only LibreHeatmaps activity records, statistics and import history. Original FIT/GPX files, watched folders, saved account sessions and settings are retained. Connected accounts may reimport missing rides.</small></div><button class="danger" id="clearActivities">Delete local activity data</button></div></details><details class="settings-subdetails settings-storage"><summary>Local data location</summary><div class="local-storage"><strong>Local data location</strong><div class="path-label">Data folder</div><code id="dataFolder">Loading…</code><div class="path-label">SQLite database</div><code id="dataFile">Loading…</code><div class="settings-actions"><div><strong>Open local data folder</strong><small>View your database and diagnostic log in your file manager. Your original exports are never moved or deleted by this control.</small></div><button id="openDataFolder">Open folder</button></div></div></details></section><section class="settings-section"><h2>Portable library</h2><p class="muted settings-note">Library backups contain the original GPS locations and telemetry. Keep backups and exported routes private unless you intend to share those locations.</p><div class="settings-actions"><div><strong>Portable library backup</strong><small>Download a self-contained ZIP of the local SQLite library and settings. Original downloaded FIT/GPX/Strava ZIP files are not included.</small></div><button id="backupLibrary" type="button">Download backup ZIP</button></div><div class="settings-actions"><div><strong>Verify a downloaded backup</strong><small>Check ZIP integrity, database health, and activity count without changing your library. Verify the saved file before clearing activities.</small></div><button id="verifyLibrary" type="button">Verify backup ZIP</button><input accept=".zip" hidden="" id="verifyLibraryFile" type="file"/></div><div class="settings-actions"><div><strong>Restore a library</strong><small>Replace the current local library with a verified LibreHeatmaps backup. Create a backup first; this operation requires confirmation.</small></div><button id="restoreLibrary" type="button">Restore from ZIP</button><input accept=".zip" hidden="" id="restoreLibraryFile" type="file"/></div><div class="muted" id="libraryStatus" role="status"></div></section></div><div class="settings-panel" id="settingsPanel-updates" role="tabpanel" aria-labelledby="settingsTab-updates" data-settings-panel="updates" hidden><div class="settings-panel-head"><p class="settings-kicker">Software updates</p><h2>Updates</h2><p>Check and install verified LibreHeatmaps releases</p></div><section class="settings-section"><h2>Software update</h2><p class="muted settings-note">Current version: <strong id="installedVersion">1.3.4</strong>. LibreHeatmaps checks GitHub in the background after opening and periodically while active. Settings also offers a manual refresh. Only release metadata is requested; activity data stays local. Downloads are SHA-256 verified before installation.</p><div class="settings-actions"><div><strong>Available releases</strong><small>New versions are checked automatically in the background. Refresh manually at any time. Your GPS data is never sent to GitHub.</small></div><button id="checkUpdate">Check for updates</button></div><div class="settings-actions"><div><strong id="updateInstallHeading">Install a verified release</strong><small id="updateInstallHelp">Previous app files are saved together in a dated ZIP inside LibreHeatmaps-backups. Imported activities stay untouched. Restart after updating.</small></div><button disabled="" id="installUpdate">Install update</button></div><div aria-live="polite" class="settings-status" id="updateStatus" role="status"></div><a hidden="" href="https://github.com/Gubna-Tech" id="releaseLink" rel="noreferrer noopener" target="_blank">View release on GitHub</a></section></div><div class="settings-panel" id="settingsPanel-about" role="tabpanel" aria-labelledby="settingsTab-about" data-settings-panel="about" hidden>
  <div class="settings-panel-head"><p class="settings-kicker">OUR STORY</p><h2>About LibreHeatmaps</h2><p>Built for cyclists. Open to every adventure.</p></div>
  <div class="lh-about-hero"><span class="lh-about-edition">LIBREHEATMAPS · OPEN SOURCE</span><h3>Your routes. Your history. Your perspective.</h3><p>Free, open-source GPS heatmaps. Your data stays local. Your history stays yours.</p></div>
  <section class="settings-section lh-about-story"><h3>Created by Gubna</h3><p>LibreHeatmaps was created by Gubna to make exploring a lifetime of GPS adventures accessible without giving up ownership of the data behind them. Cycling is our passion, but everyone who records a route should be able to explore it.</p><p>The app is developed in collaboration with <a href="https://trailsidecycles.com/" target="_blank" rel="noopener noreferrer">Trailside Cycles</a>. That partnership reflects our love of bikes, local cycling communities, and the stories behind every ride.</p></section>
@@ -9795,6 +9909,7 @@ for(const ride of rides){const wrapper=document.createElement('div');wrapper.cla
 }
 async function lhOpen3DFromList(id){lhRecordPreviewHide();await openRidePreview(id);if($('ridePreviewDialog').open&&previewRide&&String(previewRide.id)===String(id))await elevationOpen()}
 async function lhOpenFlyoverFromList(id){lhRecordPreviewHide();await openRidePreview(id);if($('ridePreviewDialog').open&&previewRide&&String(previewRide.id)===String(id))await openFlyover()}
+let previewRequest=0, editRequest=0, repairRequest=0;
 let previewRide=null;let rideProjection=null;let ridePreviewView=null;let ridePreviewFrame=0;
 const TELEMETRY_METRICS=[
  {key:'speed_mps',idx:3,label:'Speed',format:v=>((v*($('units').value==='mi'?2.236936:3.6)).toFixed(1)+($('units').value==='mi'?' mph':' km/h'))},
@@ -9880,7 +9995,7 @@ async function loadRideTelemetry(id){
   telemetrySamples=samples;$('telemetryMetric').replaceChildren();for(const m of available){const option=document.createElement('option');option.value=m.key;option.textContent=m.label;$('telemetryMetric').append(option)}
   $('telemetryMetric').value=available.find(m=>m.key==='speed_mps')?.key||available[0].key;
   $('telemetryCanvas').hidden=false;$('telemetryScrub').hidden=false;$('telemetryScrub').min='0';$('telemetryScrub').max=String(samples.length-1);$('telemetryScrub').step='1';
-  requestAnimationFrame(()=>{selectTelemetrySample(0);if(v123PendingPeak){const metric=v123PendingPeak;v123PendingPeak=null;v123JumpToPeak(metric)}});
+  requestAnimationFrame(()=>{if(request!==telemetryRequest)return;selectTelemetrySample(0);if(v123PendingPeak){const metric=v123PendingPeak;v123PendingPeak=null;v123JumpToPeak(metric)}});
  }catch(e){if(request===telemetryRequest&&$('ridePreviewDialog').open)$('telemetryStatus').textContent='Telemetry unavailable: '+e.message}
 }
 $('telemetryMetric').onchange=()=>{if(telemetrySamples.length)selectTelemetrySample(Math.max(0,telemetrySelection))};
@@ -9924,13 +10039,13 @@ function showRideSpeedReview(data){
  detail.textContent=approved?'You approved this ride. Its speed values are included in Statistics and Analytics while filters are enabled. '+(flagged?'Originally flagged by: '+review.reasons.join('; ')+'.':'It is not currently flagged by the active filters.'):
   'Automatically flagged by: '+review.reasons.join('; ')+'. Inspect the recording and include it only if the values are credible. Other activity totals and the GPS route are not excluded.';
  button.hidden=!approved&&!review.excluded;button.textContent=approved?'Return to automatic filtering':'Include this ride’s speed';
- button.onclick=async()=>{const included=!approved;button.disabled=true;try{
+ button.onclick=async()=>{const request=previewRequest;const included=!approved;button.disabled=true;try{
   const response=await fetch('/api/speed-exception',{method:'POST',headers:{'X-LibreHeatmaps-Token':TOKEN,'Content-Type':'application/json'},body:JSON.stringify({activity_id:data.id,included}),cache:'no-store'});
   const result=await response.json();if(!response.ok)throw Error(result.error||'Could not save exception');
   const confirmed=await getJson('/api/activity?id='+encodeURIComponent(data.id));if(confirmed.speed_review.approved!==included)throw Error('Exception was not confirmed by the database');
-  previewRide=confirmed;showRideSpeedReview(confirmed);$('ridePreviewStatus').textContent=included?'Exception saved and verified. This ride’s speed is now included in analysis.':'Exception cleared and verified. Automatic speed filtering now applies.';
+  if(request!==previewRequest)return;previewRide=confirmed;showRideSpeedReview(confirmed);$('ridePreviewStatus').textContent=included?'Exception saved and verified. This ride’s speed is now included in analysis.':'Exception cleared and verified. Automatic speed filtering now applies.';
   if($('statsDialog').open){await refreshInsights();if(!$('statsReview').hidden)await loadSpeedReview();if(!$('statsData').hidden)await loadDataTable()}
- }catch(e){$('ridePreviewStatus').textContent='Could not save speed review: '+e.message}finally{button.disabled=false}}
+ }catch(e){if(request===previewRequest)$('ridePreviewStatus').textContent='Could not save speed review: '+e.message}finally{button.disabled=false}}
 }
 let flyoverMap=null,flyoverRiderMarker=null,flyoverSession=0,flyoverFrame=0,flyoverPlaying=false,flyoverFollow=true;
 let flyoverPath=[],flyoverSegments=[],flyoverProgress=0,flyoverLastFrame=0,flyoverLastHud=0,flyoverCamera=null,flyoverRide=null;
@@ -10259,35 +10374,51 @@ function updateActivityEditUnitLabels(){const miles=$('units').value==='mi';
  for(const [id,label] of [['editRideDistance','Summary distance ('+suffix+')'],['editRideAvgSpeed','Average speed ('+speed+')'],['editRideMaxSpeed','Maximum speed ('+speed+')'],['editRideElevation','Climbing ('+climb+')'],['editRideTemp','Device average temperature ('+temp+')'],['editRideMaxTemp','Device maximum temperature ('+temp+')'],['editRideWeatherTemp','Weather temperature ('+temp+')'],['editRideWind','Wind speed ('+speed+')'],['editRideGust','Wind gust ('+speed+')']])$(id).closest('label').firstChild.nodeValue=label;
  $('editRideDistance').max=miles?'12427':'20000';$('editRideElevation').max=miles?'3280840':'1000000';
 }
-async function openActivityEdit(){updateActivityEditUnitLabels();if(!previewRide)return;activityEditId=previewRide.id;const selected=activityEditId;const status=$('activityEditStatus');status.textContent='Reading saved activity information…';for(const id of Object.values(v122EditInputs))$(id).disabled=true;$('saveActivityEdit').disabled=true;$('activityEditDialog').showModal();v122LoadedText={};v122LoadedNumbers={};v122SpeedSuggestion=null;$('speedEstimateStatus').textContent='';$('useSpeedEstimate').hidden=true;try{const data=await getJson('/api/activity-edit?id='+activityEditId);if(!$('activityEditDialog').open||activityEditId!==selected)return;for(const [key,id] of Object.entries(v122EditInputs)){
+async function openActivityEdit(){updateActivityEditUnitLabels();if(!previewRide)return;activityEditId=previewRide.id;const selected=activityEditId,request=++editRequest;
+$('restoreActivityEdit').disabled=true;$('reviewSpeedEstimate').disabled=true;$('editRideBikeSelect').disabled=true;
+for(const id of Object.values(v122EditInputs))$(id).value='';
+const status=$('activityEditStatus');status.textContent='Reading saved activity information…';for(const id of Object.values(v122EditInputs))$(id).disabled=true;$('saveActivityEdit').disabled=true;$('activityEditDialog').showModal();v122LoadedText={};v122LoadedNumbers={};v122SpeedSuggestion=null;$('speedEstimateStatus').textContent='';$('useSpeedEstimate').hidden=true;try{const data=await getJson('/api/activity-edit?id='+activityEditId);if(!$('activityEditDialog').open||activityEditId!==selected||request!==editRequest)return;for(const [key,id] of Object.entries(v122EditInputs)){
 let val=data.values[key];if(val===null||val===undefined)val='';else if(key==='recorded_distance_m')val=(val/activityEditUnitFactor(key)).toFixed(3).replace(/0+$/,'').replace(/[.]$/,'');else if(key==='moving_seconds'||key==='elapsed_seconds')val=(val/60).toFixed(2).replace(/0+$/,'').replace(/[.]$/,'');else if(key==='elevation_m')val=(val/activityEditUnitFactor(key)).toFixed(1).replace(/0+$/,'').replace(/[.]$/,'');else if(activityEditTemperatureFields.includes(key)&&$('units').value==='mi')val=(val*9/5+32).toFixed(1).replace(/0+$/,'').replace(/[.]$/,'');else if(['avg_speed','max_speed','wind_speed_mps','wind_gust_mps'].includes(key))val=(val/activityEditUnitFactor(key)).toFixed(2).replace(/0+$/,'').replace(/[.]$/,'');$(id).value=val;v122LoadedText[id]=String(val);v122LoadedNumbers[key]=data.values[key]}
 v122KnownGears=data.gear_options||[];const chooser=$('editRideBikeSelect');chooser.replaceChildren();const start=document.createElement('option');start.value='';start.textContent='Use custom name or no gear';chooser.append(start);for(let i=0;i<v122KnownGears.length;i++){const g=v122KnownGears[i],opt=document.createElement('option');opt.value=String(i);opt.textContent=g.name+' ('+g.count+' activities)';chooser.append(opt)}const index=v122KnownGears.findIndex(g=>g.name===data.values.bike);chooser.value=index>=0?String(index):'';
-$('restoreActivityEdit').disabled=!data.edited;for(const id of Object.values(v122EditInputs))$(id).disabled=false;$('saveActivityEdit').disabled=false;status.textContent=data.edited?'This activity has local edits; Restore original returns to the values before editing.':'Edit only the fields that need correcting. Original source files stay intact.'
-}catch(e){status.textContent='Unable to load activity: '+e.message}}
+$('reviewSpeedEstimate').disabled=false;$('editRideBikeSelect').disabled=false;$('restoreActivityEdit').disabled=!data.edited;for(const id of Object.values(v122EditInputs))$(id).disabled=false;$('saveActivityEdit').disabled=false;status.textContent=data.edited?'This activity has local edits; Restore original returns to the values before editing.':'Edit only the fields that need correcting. Original source files stay intact.'
+}catch(e){if(request===editRequest)status.textContent='Unable to load activity: '+e.message}}
 $('openActivityEdit').onclick=openActivityEdit;$('closeActivityEdit').onclick=()=>$('activityEditDialog').close();
 $('editRideBikeSelect').onchange=()=>{const gear=v122KnownGears[Number($('editRideBikeSelect').value)];if($('editRideBikeSelect').value!==''&&gear){$('editRideBike').value=gear.name;$('editRideGearId').value=gear.gear_id||''}};
-$('reviewSpeedEstimate').onclick=async()=>{if(!activityEditId)return;const status=$('speedEstimateStatus');status.textContent='Checking GPS samples and similar activities…';$('useSpeedEstimate').hidden=true;v122SpeedSuggestion=null;try{const data=await getJson('/api/activity-speed-estimate?id='+activityEditId);let lines=[];const dist=Number($('editRideDistance').value),minutes=Number($('editRideMoving').value);if(dist>0&&minutes>0)lines.push('Distance ÷ moving time: '+(dist/(minutes/60)).toFixed(2)+($('units').value==='mi'?' mph':' km/h')+' (based on your entered values).');if(data.sustained_max_mps!==null)lines.push('GPS-supported sustained peak: '+(data.sustained_max_mps/activityEditUnitFactor('max_speed')).toFixed(2)+($('units').value==='mi'?' mph':' km/h')+' from '+data.valid_intervals+' validated intervals.');else lines.push('No reliable sustained GPS maximum was found; this field cannot be inferred from average speed.');if(data.comparable_count)lines.push('Similar routes: '+data.comparable_count+' recordings, median average '+(data.comparable_median_avg_mps/activityEditUnitFactor('avg_speed')).toFixed(2)+($('units').value==='mi'?' mph':' km/h')+'. Comparisons are context, not proof.');else lines.push('No route-matched comparisons were found.');if(data.rejected_intervals)lines.push(data.rejected_intervals+' GPS intervals rejected because position, time, or elevation appeared implausible.');status.textContent=lines.join(' ');v122SpeedSuggestion={avg:dist>0&&minutes>0?dist*activityEditUnitFactor('recorded_distance_m')/(minutes*60):null,max:data.sustained_max_mps};$('useSpeedEstimate').hidden=v122SpeedSuggestion.avg===null&&v122SpeedSuggestion.max===null;}catch(e){status.textContent='Speed review unavailable: '+e.message}};
+$('reviewSpeedEstimate').onclick=async()=>{if(!activityEditId)return;const request=editRequest,status=$('speedEstimateStatus');status.textContent='Checking GPS samples and similar activities…';$('useSpeedEstimate').hidden=true;v122SpeedSuggestion=null;try{const data=await getJson('/api/activity-speed-estimate?id='+activityEditId);if(request!==editRequest)return;let lines=[];const dist=Number($('editRideDistance').value),minutes=Number($('editRideMoving').value);if(dist>0&&minutes>0)lines.push('Distance ÷ moving time: '+(dist/(minutes/60)).toFixed(2)+($('units').value==='mi'?' mph':' km/h')+' (based on your entered values).');if(data.sustained_max_mps!==null)lines.push('GPS-supported sustained peak: '+(data.sustained_max_mps/activityEditUnitFactor('max_speed')).toFixed(2)+($('units').value==='mi'?' mph':' km/h')+' from '+data.valid_intervals+' validated intervals.');else lines.push('No reliable sustained GPS maximum was found; this field cannot be inferred from average speed.');if(data.comparable_count)lines.push('Similar routes: '+data.comparable_count+' recordings, median average '+(data.comparable_median_avg_mps/activityEditUnitFactor('avg_speed')).toFixed(2)+($('units').value==='mi'?' mph':' km/h')+'. Comparisons are context, not proof.');else lines.push('No route-matched comparisons were found.');if(data.rejected_intervals)lines.push(data.rejected_intervals+' GPS intervals rejected because position, time, or elevation appeared implausible.');status.textContent=lines.join(' ');v122SpeedSuggestion={avg:dist>0&&minutes>0?dist*activityEditUnitFactor('recorded_distance_m')/(minutes*60):null,max:data.sustained_max_mps};$('useSpeedEstimate').hidden=v122SpeedSuggestion.avg===null&&v122SpeedSuggestion.max===null;}catch(e){if(request===editRequest)status.textContent='Speed review unavailable: '+e.message}};
 $('useSpeedEstimate').onclick=()=>{if(!v122SpeedSuggestion)return;if(v122SpeedSuggestion.avg!==null)$('editRideAvgSpeed').value=(v122SpeedSuggestion.avg/activityEditUnitFactor('avg_speed')).toFixed(2);if(v122SpeedSuggestion.max!==null)$('editRideMaxSpeed').value=(v122SpeedSuggestion.max/activityEditUnitFactor('max_speed')).toFixed(2);$('speedEstimateStatus').textContent+=' Suggested values filled; review them, then select Save activity to apply. Original sensor data remains unchanged.'};
 $('activityEditForm').onsubmit=async event=>{event.preventDefault();if(!activityEditId)return;const status=$('activityEditStatus');let values={};for(const [key,id] of Object.entries(v122EditInputs))values[key]=$(id).value.trim();for(const key of ['recorded_distance_m','moving_seconds','elapsed_seconds','elevation_m','avg_speed','max_speed','wind_speed_mps','wind_gust_mps','avg_heart_rate','avg_power','avg_cadence','calories_kcal','avg_temp_c','max_temp_c','weather_temp_c']){const typed=values[key],id=v122EditInputs[key];values[key]=typed===v122LoadedText[id]?v122LoadedNumbers[key]:(typed===''?null:(activityEditTemperatureFields.includes(key)&&$('units').value==='mi'?(Number(typed)-32)*5/9:Number(typed)*activityEditUnitFactor(key)))}values.day=values.day||null;
-const btn=$('saveActivityEdit');btn.disabled=true;status.textContent='Saving local corrections…';try{await v122Post('/api/activity-edit',{activity_id:activityEditId,action:'save',values});$('activityEditDialog').close();await openRidePreview(activityEditId);await refreshStats(true)}catch(e){status.textContent=e.message}finally{btn.disabled=false}};
-$('restoreActivityEdit').onclick=async()=>{if(!activityEditId||!confirm('Restore the original imported values for this activity?'))return;try{await v122Post('/api/activity-edit',{activity_id:activityEditId,action:'restore'});$('activityEditDialog').close();await openRidePreview(activityEditId);await refreshStats(true)}catch(e){$('activityEditStatus').textContent=e.message}};
+const request=editRequest,restoreDisabled=$('restoreActivityEdit').disabled,btn=$('saveActivityEdit');btn.disabled=true;$('restoreActivityEdit').disabled=true;status.textContent='Saving local corrections…';try{await v122Post('/api/activity-edit',{activity_id:activityEditId,action:'save',values});if(request!==editRequest||!$('activityEditDialog').open)return;$('activityEditDialog').close();await openRidePreview(activityEditId);await refreshStats(true)}catch(e){if(request===editRequest)status.textContent=e.message}finally{if(request===editRequest){btn.disabled=false;$('restoreActivityEdit').disabled=restoreDisabled}}};
+$('restoreActivityEdit').onclick=async()=>{if(!activityEditId||!confirm('Restore the original imported values for this activity?'))return;const request=editRequest;$('saveActivityEdit').disabled=true;$('restoreActivityEdit').disabled=true;try{await v122Post('/api/activity-edit',{activity_id:activityEditId,action:'restore'});if(request!==editRequest||!$('activityEditDialog').open)return;$('activityEditDialog').close();await openRidePreview(activityEditId);await refreshStats(true)}catch(e){if(request===editRequest){$('activityEditStatus').textContent=e.message;$('saveActivityEdit').disabled=false;$('restoreActivityEdit').disabled=false}}};
 function drawRouteRepairComparison(review){const canvas=$('routeRepairCanvas'),ctx=canvas.getContext('2d');if(!ctx)return;const w=canvas.width,h=canvas.height;ctx.clearRect(0,0,w,h);const before=review.original_points||[],after=review.proposed_points||[];const valid=before.filter(Boolean);if(!valid.length)return;let north=-90,south=90,west=180,east=-180;for(const point of valid){north=Math.max(north,point[0]);south=Math.min(south,point[0]);west=Math.min(west,point[1]);east=Math.max(east,point[1])}const mid=(north+south)/2,lonFactor=Math.max(.1,Math.cos(mid*Math.PI/180));const spanX=Math.max(.000015,(east-west)*lonFactor),spanY=Math.max(.000015,north-south),scale=Math.min((w-48)/spanX,(h-36)/spanY);const centerX=(east+west)/2,centerY=(north+south)/2;
 const xy=p=>[w/2+(p[1]-centerX)*lonFactor*scale,h/2-(p[0]-centerY)*scale];const draw=(points,color,width,dash)=>{ctx.beginPath();let begun=false;for(const p of points){if(!p){begun=false;continue}const [x,y]=xy(p);if(begun)ctx.lineTo(x,y);else ctx.moveTo(x,y);begun=true}ctx.strokeStyle=color;ctx.lineWidth=width;ctx.lineCap='round';ctx.lineJoin='round';ctx.setLineDash(dash);ctx.stroke();ctx.setLineDash([])};
 draw(before,'#FFCE7C',3,[7,4]);draw(after,'#FAF0CA',2.5,[]);for(const p of review.proposals||[]){const [x,y]=xy(p.outlier);ctx.beginPath();ctx.arc(x,y,4,0,2*Math.PI);ctx.fillStyle='#ffc76e';ctx.fill()}}
-async function openRouteRepair(){if(!previewRide)return;routeRepairId=previewRide.id;routeRepairSnapshot=null;$('routeRepairDialog').showModal();$('routeRepairStatus').textContent='Reviewing local GPS positions…';$('routeRepairCandidates').replaceChildren();$('applyRouteRepair').disabled=true;$('restoreRouteRepair').hidden=true;const ctx=$('routeRepairCanvas').getContext('2d');ctx?.clearRect(0,0,900,270);
-try{const review=await getJson('/api/route-repair?id='+routeRepairId);routeRepairSnapshot=review;
+async function openRouteRepair(){if(!previewRide)return;const request=++repairRequest;$('routeRepairSummary').textContent='';routeRepairId=previewRide.id;routeRepairSnapshot=null;$('routeRepairDialog').showModal();$('routeRepairStatus').textContent='Reviewing local GPS positions…';$('routeRepairCandidates').replaceChildren();$('applyRouteRepair').disabled=true;$('restoreRouteRepair').hidden=true;const ctx=$('routeRepairCanvas').getContext('2d');ctx?.clearRect(0,0,900,270);
+try{const review=await getJson('/api/route-repair?id='+routeRepairId);if(request!==repairRequest||!$('routeRepairDialog').open)return;routeRepairSnapshot=review;
 if(review.applied){$('routeRepairStatus').textContent='A reviewed repair has been applied to this route.';$('routeRepairSummary').textContent=(review.changes?.length||0)+' GPS anomaly correction(s); original GPS coordinates and recorded telemetry are preserved for restoration.';$('restoreRouteRepair').hidden=false;return}
 $('routeRepairStatus').textContent=review.proposals.length?review.proposals.length+' high-confidence candidate(s) found; nothing has been changed.':'No high-confidence isolated spikes detected. No changes are recommended.';
 $('routeRepairSummary').textContent='Original stored GPS distance: '+distanceLabel(review.original_distance_m)+' · All proposals applied: '+distanceLabel(review.proposed_distance_m)+'. The visual preview shows all proposals; only checked repairs will be applied. Device-reported distance remains unchanged.';drawRouteRepairComparison(review);
 for(const proposal of review.proposals){const label=document.createElement('label'),input=document.createElement('input'),copy=document.createElement('span');input.type='checkbox';input.value=proposal.sample_index;input.checked=true;input.onchange=()=>{$('applyRouteRepair').disabled=!$('routeRepairCandidates').querySelector('input:checked')};copy.textContent='Suspicious GPS point: '+nice(proposal.jump_speed_kmh*($('units').value==='mi'?.621371:1),1)+($('units').value==='mi'?' mph':' km/h')+' apparent jump over '+proposal.time_seconds+' seconds · detour ~'+nice(proposal.detour_m*($('units').value==='mi'?3.28084:1),0)+($('units').value==='mi'?' ft':' m')+' · original position '+proposal.outlier.join(', ')+' → interpolated between '+proposal.before.join(', ')+' and '+proposal.after.join(', ');label.append(input,copy);$('routeRepairCandidates').append(label)}$('applyRouteRepair').disabled=!review.proposals.length;
-}catch(e){$('routeRepairStatus').textContent='Review unavailable: '+e.message}}
+}catch(e){if(request===repairRequest)$('routeRepairStatus').textContent='Review unavailable: '+e.message}}
 $('openRouteRepair').onclick=openRouteRepair;$('closeRouteRepair').onclick=()=>$('routeRepairDialog').close();
 $('applyRouteRepair').onclick=async()=>{if(!routeRepairId||!routeRepairSnapshot)return;const selection=[...$('routeRepairCandidates').querySelectorAll('input:checked')].map(el=>Number(el.value));if(!selection.length)return;if(!confirm('Apply '+selection.length+' reviewed GPS spike correction(s)?\n\nOriginal route and telemetry will be preserved in your local library for restoration.'))return;const btn=$('applyRouteRepair');btn.disabled=true;try{await v122Post('/api/route-repair',{activity_id:routeRepairId,action:'apply',selection});$('routeRepairDialog').close();await openRidePreview(routeRepairId);await refreshStats(true)}catch(e){$('routeRepairStatus').textContent=e.message;btn.disabled=false}};
 $('restoreRouteRepair').onclick=async()=>{if(!routeRepairId||!confirm('Restore the original GPS track and sensor locations for this ride?'))return;try{await v122Post('/api/route-repair',{activity_id:routeRepairId,action:'restore'});$('routeRepairDialog').close();await openRidePreview(routeRepairId);await refreshStats(true)}catch(e){$('routeRepairStatus').textContent=e.message}};
 
 async function openRidePreview(id){
+const request=++previewRequest;
+++telemetryRequest;
+telemetrySamples=[];
+telemetrySelection=-1;
+rideProjection=null;
+$('ridePreviewSource').textContent='';
+$('ridePreviewTiles').replaceChildren();
+$('ridePreviewBadge').textContent='';
+$('ridePreviewAttribution').hidden=true;
+const marker=$('telemetryMarkerCanvas');
+marker.getContext('2d')?.clearRect(0,0,marker.width,marker.height);
+const previewCanvas=$('ridePreviewCanvas');
+if(previewCanvas)previewCanvas.getContext('2d')?.clearRect(0,0,previewCanvas.width,previewCanvas.height);
 const dialog=$('ridePreviewDialog');v123PendingPeak=null;previewRide=null;ridePreviewView=null;$('showRideMap').disabled=true;$('openActivitySources').disabled=true;$('openFlyover').disabled=true;$('openElevation').disabled=true;$('openActivityEdit').disabled=true;$('openRouteRepair').disabled=true;$('ridePreviewTitle').textContent='Loading activity…';$('ridePreviewSubtitle').textContent='Private, local GPS preview';$('ridePreviewDetails').replaceChildren();$('ridePreviewStatus').textContent='Reading the route from your local database…';if(!dialog.open)dialog.showModal();$('rideReviewPanel').hidden=true;$('rideTelemetry').hidden=true;
-try{const data=await getJson('/api/activity?id='+encodeURIComponent(id));if(!dialog.open)return;previewRide=data;$('ridePreviewTitle').textContent=data.name||'Untitled activity';$('ridePreviewDialog').querySelector('.v120-telemetry-heading strong').textContent=activityFocus==='foot'?'Activity telemetry':'Ride telemetry';$('telemetryScrub').setAttribute('aria-label',activityFocus==='foot'?'Select recorded activity position':'Select recorded ride position');$('ridePreviewSubtitle').textContent=[lhUSDate(data.day),data.sport].filter(Boolean).join(' · ');$('ridePreviewStatus').textContent=state.online?'Your GPS route stays local. Optional '+(state.mode==='satellite'?'Esri satellite imagery':'OpenStreetMap background')+' tiles contact the selected map provider.':'Online map tiles are disabled. The recorded GPS route remains visible without a background map.';$('showRideMap').disabled=false;$('openActivitySources').disabled=false;$('openActivityEdit').disabled=false;$('openRouteRepair').disabled=false;$('openFlyover').disabled=!(Array.isArray(data.points)&&data.points.filter(Boolean).length>=2);$('openElevation').disabled=$('openFlyover').disabled;
+try{const data=await getJson('/api/activity?id='+encodeURIComponent(id));if(!dialog.open||request!==previewRequest)return;previewRide=data;$('ridePreviewTitle').textContent=data.name||'Untitled activity';$('ridePreviewDialog').querySelector('.v120-telemetry-heading strong').textContent=activityFocus==='foot'?'Activity telemetry':'Ride telemetry';$('telemetryScrub').setAttribute('aria-label',activityFocus==='foot'?'Select recorded activity position':'Select recorded ride position');$('ridePreviewSubtitle').textContent=[lhUSDate(data.day),data.sport].filter(Boolean).join(' · ');$('ridePreviewStatus').textContent=state.online?'Your GPS route stays local. Optional '+(state.mode==='satellite'?'Esri satellite imagery':'OpenStreetMap background')+' tiles contact the selected map provider.':'Online map tiles are disabled. The recorded GPS route remains visible without a background map.';$('showRideMap').disabled=false;$('openActivitySources').disabled=false;$('openActivityEdit').disabled=false;$('openRouteRepair').disabled=false;$('openFlyover').disabled=!(Array.isArray(data.points)&&data.points.filter(Boolean).length>=2);$('openElevation').disabled=$('openFlyover').disabled;
 const speedUnit=$('units').value==='mi'?' mph':' km/h',speedFactor=$('units').value==='mi'?2.236936:3.6;
 const recorded=n=>n===null||n===undefined||!Number.isFinite(Number(n))?null:Number(n);
 const facts=[['Distance',distanceLabel(data.distance_m)],['Moving time',timeLabel(data.moving_seconds)],['Elapsed time',timeLabel(data.elapsed_seconds)],['Elevation gain',recorded(data.elevation_m)===null?'Not recorded':nice(data.elevation_m*($('units').value==='mi'?3.28084:1),0)+($('units').value==='mi'?' ft':' m')],[activityFocus==='foot'?'Average pace':'Average speed',recorded(data.avg_speed)===null?'Not recorded':activityFocus==='foot'?paceLabel(data.avg_speed):nice(data.avg_speed*speedFactor,1)+speedUnit],[activityFocus==='foot'?'Peak speed':'Maximum speed',recorded(data.max_speed)===null?'Not recorded':nice(data.max_speed*speedFactor,1)+speedUnit],...((activityFocus==='foot')?[]:[['Average power',recorded(data.avg_power)===null?'Not recorded':nice(data.avg_power,0)+' W']]),['Average heart rate',recorded(data.avg_heart_rate)===null?'Not recorded':nice(data.avg_heart_rate,0)+' bpm'],...((activityFocus==='foot')?[]:[['Gear',data.bike||'Not recorded']]),['GPS samples',nice(data.point_count,0)],['GPS track distance',recorded(data.gps_distance_m)===null?'Not recorded':distanceLabel(data.gps_distance_m)],['Source distance',recorded(data.reported_distance_m)===null?'Not recorded':distanceLabel(data.reported_distance_m)]];
@@ -10302,8 +10433,8 @@ const peak=(label==='Maximum speed'||label==='Peak speed')?data.peak_samples?.sp
 if(peak){const action=document.createElement('button');action.className='v123-peak-jump';action.type='button';const val=(label==='Maximum speed'||label==='Peak speed')?nice(peak.value*speedFactor,1)+speedUnit:nice(peak.value,0)+' rpm';action.textContent='Show where: '+val+' sampled';action.title='Locate the fastest timestamped sensor sample on this GPS route. A ride-wide summary maximum may differ.';action.onclick=()=>v123JumpToPeak((label==='Maximum speed'||label==='Peak speed')?'speed':'cadence');box.append(action)}
 metricBuckets[bucketFor(label)].items.push(box)}
 for(const bucket of Object.values(metricBuckets)){if(!bucket.items.length)continue;const section=document.createElement('section');section.className='lh-metric-bucket';const heading=document.createElement('div');heading.className='lh-metric-header';const glyph=document.createElement('span');glyph.className='lh-metric-icon';glyph.textContent=bucket.symbol;glyph.setAttribute('aria-hidden','true');const text=document.createElement('div');const title=document.createElement('h3');title.textContent=bucket.title;const caption=document.createElement('p');caption.textContent=bucket.caption;text.append(title,caption);heading.append(glyph,text);const grid=document.createElement('div');grid.className='lh-metric-grid';grid.append(...bucket.items);section.append(heading,grid);$('ridePreviewDetails').append(section)}
-loadRideTelemetry(data.id);const sources=[];if(data.filename)sources.push('File: '+data.filename);if(data.moving_source)sources.push('Moving time: '+(data.moving_source==='gps'?'GPS estimate':data.moving_source));if(data.elevation_source)sources.push('Elevation: '+(data.elevation_source==='gps'?'GPS estimate':data.elevation_source));$('ridePreviewSource').textContent=sources.join(' · ');showRideSpeedReview(data);requestAnimationFrame(()=>drawRidePreview(data));
-}catch(e){$('ridePreviewTitle').textContent='Could not load this activity';$('ridePreviewStatus').textContent=e.message}
+loadRideTelemetry(data.id);const sources=[];if(data.filename)sources.push('File: '+data.filename);if(data.moving_source)sources.push('Moving time: '+(data.moving_source==='gps'?'GPS estimate':data.moving_source));if(data.elevation_source)sources.push('Elevation: '+(data.elevation_source==='gps'?'GPS estimate':data.elevation_source));$('ridePreviewSource').textContent=sources.join(' · ');showRideSpeedReview(data);requestAnimationFrame(()=>{if(request===previewRequest&&dialog.open)drawRidePreview(data)});
+}catch(e){if(request!==previewRequest||!dialog.open)return;$('ridePreviewTitle').textContent='Could not load this activity';$('ridePreviewStatus').textContent=e.message}
 }
 function ridePreviewFit(){ridePreviewView=null;if(previewRide)drawRidePreview(previewRide)}
 function ridePreviewRedraw(){if(ridePreviewFrame)return;ridePreviewFrame=requestAnimationFrame(()=>{ridePreviewFrame=0;if(previewRide)drawRidePreview(previewRide)})}
@@ -10352,7 +10483,7 @@ previewMap.addEventListener('pointerdown',event=>{if(!previewRide||!rideProjecti
 previewMap.addEventListener('pointermove',event=>{const before=previewPointers.get(event.pointerId);if(!before)return;previewPointers.set(event.pointerId,{x:event.clientX,y:event.clientY});if(previewPointers.size===1){ridePreviewPan(event.clientX-before.x,event.clientY-before.y);return}if(previewPointers.size===2){const points=[...previewPointers.values()],distance=Math.hypot(points[0].x-points[1].x,points[0].y-points[1].y);const midpoint={clientX:(points[0].x+points[1].x)/2,clientY:(points[0].y+points[1].y)/2};if(pinchDistance&& (distance>pinchDistance*1.25||distance<pinchDistance*.8)){const [x,y]=previewAt(midpoint);ridePreviewZoom(distance>pinchDistance?1:-1,x,y);pinchDistance=distance}}});
 function previewPointerStop(event){previewPointers.delete(event.pointerId);if(previewPointers.size<2)pinchDistance=0;if(!previewPointers.size)previewMap.classList.remove('lh-map-dragging')}
 previewMap.addEventListener('pointerup',previewPointerStop);previewMap.addEventListener('pointercancel',previewPointerStop);previewMap.addEventListener('lostpointercapture',previewPointerStop);
-$('closeRidePreview').onclick=()=>$('ridePreviewDialog').close();$('backToStats').onclick=()=>$('ridePreviewDialog').close();$('ridePreviewDialog').addEventListener('close',()=>{if($('activityEditDialog').open)$('activityEditDialog').close();if($('routeRepairDialog').open)$('routeRepairDialog').close();if($('flyoverDialog').open)$('flyoverDialog').close();if($('elevationDialog').open)elevationClose();++telemetryRequest;telemetrySamples=[];telemetrySelection=-1;previewRide=null;rideProjection=null;ridePreviewView=null;previewPointers.clear();if(ridePreviewFrame)cancelAnimationFrame(ridePreviewFrame);ridePreviewFrame=0;$('ridePreviewTiles').replaceChildren();$('rideTelemetry').hidden=true});
+$('closeRidePreview').onclick=()=>$('ridePreviewDialog').close();$('backToStats').onclick=()=>$('ridePreviewDialog').close();$('ridePreviewDialog').addEventListener('close',()=>{if($('ridePreviewDialog').open)return;++previewRequest;if($('activityEditDialog').open)$('activityEditDialog').close();if($('routeRepairDialog').open)$('routeRepairDialog').close();if($('flyoverDialog').open)$('flyoverDialog').close();if($('elevationDialog').open)elevationClose();++telemetryRequest;telemetrySamples=[];telemetrySelection=-1;previewRide=null;rideProjection=null;ridePreviewView=null;previewPointers.clear();if(ridePreviewFrame)cancelAnimationFrame(ridePreviewFrame);ridePreviewFrame=0;$('ridePreviewTiles').replaceChildren();$('rideTelemetry').hidden=true});
 $('showRideMap').onclick=()=>{if(!previewRide)return;const ride=previewRide;state.activeRideId=ride.id;state.activeRideBounds=ride.bounds;$('clearRide').hidden=false;$('mapCaption').querySelector('.map-caption-title').textContent=ride.name||'Selected GPS activity';$('ridePreviewDialog').close();if($('statsDialog').open)$('statsDialog').close();loadedKey='';fitBounds(ride.bounds,false)};
 $('clearRide').onclick=()=>{state.activeRideId=null;$('clearRide').hidden=true;$('mapCaption').querySelector('.map-caption-title').textContent='Your GPS heatmap';loadedKey='';fitBounds(state.focusBounds||state.bounds)};
 window.addEventListener('resize',()=>{if($('ridePreviewDialog').open&&previewRide){drawRidePreview(previewRide);if(telemetrySamples.length)drawTelemetryChart()}});
@@ -11221,7 +11352,7 @@ $('yearbookExport').onclick=()=>{const r=currentYearbook;if(!r?.activities)retur
 
 async function duplicateRequest(payload){const response=await fetch('/api/duplicates/action',{method:'POST',headers:{'X-LibreHeatmaps-Token':TOKEN,'Content-Type':'application/json'},body:JSON.stringify(payload),cache:'no-store'});const data=await response.json();if(!response.ok)throw Error(data.error||'Duplicate action failed');return data}
 let duplicateBusy=false;
-async function refreshDuplicateReview(){const status=$('duplicateStatus'),root=$('duplicatePairs'),archive=$('duplicateArchive');if(duplicateBusy)return;duplicateBusy=true;$('scanDuplicates').disabled=true;status.textContent='Checking timestamped route recordings locally…';try{const result=await getJson('/api/duplicates');root.replaceChildren();archive.replaceChildren();status.textContent=result.pairs.length+' high-confidence potential pairs and '+(result.combined_sources||[]).length+' combined multi-source rides. '+(result.truncated?'Showing the first 250 pairs. ':'')+'Nothing changes until you choose and save. '+(result.warning||''); for(const pair of result.pairs){const section=document.createElement('div');section.className='v121-duplicate-card';const heading=document.createElement('strong');heading.textContent=lhUSDate(pair.first.day)+' · '+distanceLabel(pair.first.distance_m)+' · route deviation ~'+pair.median_route_offset_m+' m';section.append(heading);const opts=document.createElement('div');opts.className='v121-duplicate-options';const name='keep-'+pair.first.id+'-'+pair.second.id;const preferred=[pair.first,pair.second].sort((a,b)=>(b.richness-a.richness)||(b.telemetry_count-a.telemetry_count)||(b.points-a.points))[0].id;for(const ride of [pair.first,pair.second]){const label=document.createElement('label'),radio=document.createElement('input'),copy=document.createElement('span');radio.type='radio';radio.name=name;radio.value=ride.id;radio.checked=ride.id===preferred;copy.textContent=ride.name+' · '+ride.filename+' · '+ride.points.toLocaleString()+' GPS points · '+ride.richness+' sensor channels';if(ride.id===preferred){const hint=document.createElement('small');hint.textContent='Suggested keeper';copy.append(document.createTextNode(' · '),hint)}label.append(radio,copy);const row=document.createElement('div');row.className='v121-duplicate-choice';const previewButton=document.createElement('button');previewButton.type='button';previewButton.textContent='Preview route';previewButton.onclick=()=>openRidePreview(ride.id);row.append(label,previewButton);opts.append(row)}section.append(opts);const action=document.createElement('button');action.type='button';action.textContent='Combine source recordings';action.onclick=async()=>{const keep=Number(section.querySelector('input:checked')?.value),remove=keep===pair.first.id?pair.second.id:pair.first.id;const chosen=keep===pair.first.id?pair.first:pair.second,removed=remove===pair.first.id?pair.first:pair.second;if(!confirm('Keep "'+chosen.name+'" and archive "'+removed.name+'"?\n\nThe archived copy can be restored from this screen. Original source files on disk are not affected.'))return;action.disabled=true;try{await duplicateRequest({action:'archive',keep_id:keep,remove_id:remove});await refreshStats(true);await refreshDuplicateReview()}catch(e){status.textContent='Could not archive: '+e.message;action.disabled=false}};section.append(action);root.append(section)}if(result.archived.length){const title=document.createElement('h4');title.textContent='Archived recordings · available to restore';archive.append(title);for(const item of result.archived){const row=document.createElement('div');row.className='v121-archived-row';const text=document.createElement('span');text.textContent=item.name+' · '+lhUSDate(item.archived_at);const restore=document.createElement('button');restore.type='button';restore.textContent='Restore';restore.onclick=async()=>{if(!confirm('Restore '+item.name+' to the active library?'))return;restore.disabled=true;try{await duplicateRequest({action:'restore',archive_id:item.id});await refreshStats(true);await refreshDuplicateReview()}catch(e){status.textContent='Could not restore: '+e.message;restore.disabled=false}};row.append(text,restore);archive.append(row)}}else{const p=document.createElement('p');p.className='muted';p.textContent='No archived duplicates to restore.';archive.append(p)}}catch(e){status.textContent='Duplicate scan unavailable: '+e.message}finally{duplicateBusy=false;$('scanDuplicates').disabled=false}}
+async function refreshDuplicateReview(){const status=$('duplicateStatus'),root=$('duplicatePairs'),archive=$('duplicateArchive');if(duplicateBusy)return;duplicateBusy=true;$('scanDuplicates').disabled=true;status.textContent='Checking timestamped route recordings locally…';try{const result=await getJson('/api/duplicates');root.replaceChildren();archive.replaceChildren();status.textContent=result.pairs.length+' high-confidence potential pairs and '+(result.combined_count??(result.combined_sources||[]).length)+' combined multi-source rides. '+(result.truncated?'Showing the first 250 pairs. ':'')+'Nothing changes until you choose and save. '+(result.warning||''); for(const pair of result.pairs){const section=document.createElement('div');section.className='v121-duplicate-card';const heading=document.createElement('strong');heading.textContent=lhUSDate(pair.first.day)+' · '+distanceLabel(pair.first.distance_m)+' · route deviation ~'+pair.median_route_offset_m+' m';section.append(heading);const opts=document.createElement('div');opts.className='v121-duplicate-options';const name='keep-'+pair.first.id+'-'+pair.second.id;const preferred=[pair.first,pair.second].sort((a,b)=>(b.richness-a.richness)||(b.telemetry_count-a.telemetry_count)||(b.points-a.points))[0].id;for(const ride of [pair.first,pair.second]){const label=document.createElement('label'),radio=document.createElement('input'),copy=document.createElement('span');radio.type='radio';radio.name=name;radio.value=ride.id;radio.checked=ride.id===preferred;copy.textContent=ride.name+' · '+ride.filename+' · '+ride.points.toLocaleString()+' GPS points · '+ride.richness+' sensor channels';if(ride.id===preferred){const hint=document.createElement('small');hint.textContent='Suggested keeper';copy.append(document.createTextNode(' · '),hint)}label.append(radio,copy);const row=document.createElement('div');row.className='v121-duplicate-choice';const previewButton=document.createElement('button');previewButton.type='button';previewButton.textContent='Preview route';previewButton.onclick=()=>openRidePreview(ride.id);row.append(label,previewButton);opts.append(row)}section.append(opts);const action=document.createElement('button');action.type='button';action.textContent='Combine source recordings';action.onclick=async()=>{const keep=Number(section.querySelector('input:checked')?.value),remove=keep===pair.first.id?pair.second.id:pair.first.id;const chosen=keep===pair.first.id?pair.first:pair.second,removed=remove===pair.first.id?pair.first:pair.second;if(!confirm('Keep "'+chosen.name+'" and archive "'+removed.name+'"?\n\nThe archived copy can be restored from this screen. Original source files on disk are not affected.'))return;action.disabled=true;try{await duplicateRequest({action:'archive',keep_id:keep,remove_id:remove});await refreshStats(true);await refreshDuplicateReview()}catch(e){status.textContent='Could not archive: '+e.message;action.disabled=false}};section.append(action);root.append(section)}if(result.archived.length){const title=document.createElement('h4');title.textContent='Archived recordings · available to restore';archive.append(title);for(const item of result.archived){const row=document.createElement('div');row.className='v121-archived-row';const text=document.createElement('span');text.textContent=item.name+' · '+lhUSDate(item.archived_at);const restore=document.createElement('button');restore.type='button';restore.textContent='Restore';restore.onclick=async()=>{if(!confirm('Restore '+item.name+' to the active library?'))return;restore.disabled=true;try{await duplicateRequest({action:'restore',archive_id:item.id});await refreshStats(true);await refreshDuplicateReview()}catch(e){status.textContent='Could not restore: '+e.message;restore.disabled=false}};row.append(text,restore);archive.append(row)}}else{const p=document.createElement('p');p.className='muted';p.textContent='No archived duplicates to restore.';archive.append(p)}}catch(e){status.textContent='Duplicate scan unavailable: '+e.message}finally{duplicateBusy=false;$('scanDuplicates').disabled=false}}
 
 let sourceReviewLoading=0;
 const sourceFieldGroups=[
@@ -11339,56 +11470,7 @@ document.querySelector('.terrain-rail').addEventListener('keydown',event=>{if(ev
 $('openLibrarySources').onclick=()=>{lhSourcePage.classList.remove('lh-integrated-view');openSourceReview()};
 $('closeSourceReview').onclick=()=>{lhSourcePage.close();requestAnimationFrame(updateMap)};
 $('sourceReviewDialog').addEventListener('close',()=>{++sourceReviewLoading});
-function v123SourceValue(key,raw){
- const imperial=$('units').value==='mi',number=Number(raw);
- if(typeof raw!=='number'||!Number.isFinite(number))return String(raw).slice(0,72);
- if(key==='recorded_distance_m')return distanceLabel(number);
- if(key==='elevation_m')return nice(number*(imperial?3.28084:1),0)+(imperial?' ft':' m');
- if(key==='moving_seconds'||key==='elapsed_seconds')return timeLabel(number);
- if(key==='avg_speed'||key==='max_speed'||key==='wind_speed_mps'||key==='wind_gust_mps')return nice(number*(imperial?2.236936:3.6),1)+(imperial?' mph':' km/h');
- if(key==='avg_temp_c'||key==='max_temp_c'||key==='weather_temp_c')return nice(imperial?number*9/5+32:number,1)+(imperial?' °F':' °C');
- if(key==='avg_power'||key==='max_power'||key==='normalized_power')return nice(number,0)+' W';
- if(key==='avg_cadence'||key==='max_cadence')return nice(number,0)+' rpm';
- if(key==='avg_heart_rate'||key==='max_heart_rate')return nice(number,0)+' bpm';
- if(key==='calories_kcal')return nice(number,0)+' kcal';
- return String(raw).slice(0,72);
-}
 const v123FieldLabels={name:'Activity name',sport:'Activity type',day:'Date',bike:'Bike',gear_id:'Gear ID',recorded_distance_m:'Recorded distance',moving_seconds:'Moving time',elapsed_seconds:'Elapsed time',elevation_m:'Elevation gain',avg_speed:'Average speed',max_speed:'Maximum speed',avg_heart_rate:'Average heart rate',avg_power:'Average power',calories_kcal:'Calories',avg_cadence:'Average cadence',max_cadence:'Maximum cadence',total_cycles:'Total cycles / strokes',max_power:'Maximum power',normalized_power:'Normalized power',training_stress_score:'Training stress',intensity_factor:'Intensity factor',max_heart_rate:'Maximum heart rate',avg_temp_c:'Average temperature',max_temp_c:'Maximum temperature',weather_temp_c:'Weather temperature',wind_speed_mps:'Wind speed',wind_gust_mps:'Wind gust',humidity_pct:'Humidity',weather_condition:'Weather condition'};
-function v123SourceSelection(root,group,options={}){
- const card=document.createElement('details');card.className='v121-duplicate-card v123-source-card';card.open=!!options.expanded;
- const title=document.createElement('summary');title.textContent=(group.day?lhUSDate(group.day):'Unknown date')+' · '+group.name+' · '+group.sources.length+' available recordings';card.append(title);
- const intro=document.createElement('p');intro.className='muted';intro.textContent='Choose which recording supplies shared measurements. Measurements found in only one recording are added automatically. Your originals and manual edits are preserved.';card.append(intro);
- const context=document.createElement('div');context.className='lh-source-context';for(const src of group.sources){const chip=document.createElement('span');chip.className='lh-source-chip';chip.textContent=src.provider+' · '+src.label;context.append(chip)}card.append(context);
- const info=document.createElement('p');info.className='lh-source-help';info.textContent='Each selector lists actual recorded values and filenames. Keep current value means no replacement is made for that field. Changing a route or timestamped trace is optional; nothing is edited until Save.';card.append(info);
- const entries=Object.entries(v123FieldLabels).filter(([key])=>group.sources.some(src=>src.fields[key]!==undefined && src.fields[key]!==null));
- const grid=document.createElement('div');grid.className='v123-source-grid';let previousSection='';
- const sectionOf=key=>['name','sport','day','bike','gear_id'].includes(key)?'Activity identity & equipment':(['recorded_distance_m','moving_seconds','elapsed_seconds','elevation_m','avg_speed','max_speed'].includes(key)?'Distance, time & elevation':'Sensors & conditions');
- for(const [key,label] of entries){
-  const available=group.sources.filter(src=>src.fields[key]!==undefined&&src.fields[key]!==null);
-  if(available.length<2)continue;
-  const section=sectionOf(key);if(section!==previousSection){const heading=document.createElement('div');heading.className='lh-source-subgroup';heading.textContent=section;grid.append(heading);previousSection=section}
-  const field=document.createElement('label');field.className='v123-source-field';field.append(document.createTextNode(label));
-  const select=document.createElement('select');select.dataset.field=key;
-  const keep=document.createElement('option');keep.value='';keep.textContent='Keep current value';select.append(keep);
-  for(const src of available){const o=document.createElement('option');o.value=String(src.id);const raw=src.fields[key];o.textContent=src.provider+' · '+src.label+' · '+v123SourceValue(key,raw);select.append(o)}
-  select.value=String(group.choices[key]||'');field.append(select);grid.append(field)
- }
- previousSection='';
- for(const [key,label,property] of [['route','GPS route geometry','has_route'],['telemetry','Timestamped sensor trace','has_telemetry']]){
-  const available=group.sources.filter(src=>src[property]);if(available.length<2)continue;
-  if(!previousSection){const heading=document.createElement('div');heading.className='lh-source-subgroup';heading.textContent='GPS route & recorded samples';grid.append(heading);previousSection='route'}
-  const field=document.createElement('label');field.className='v123-source-field';field.append(document.createTextNode(label));
-  const select=document.createElement('select');select.dataset.field=key;const keep=document.createElement('option');keep.value='';keep.textContent='Keep current recording';select.append(keep);
-  for(const src of available){const o=document.createElement('option');o.value=String(src.id);o.textContent=src.provider+' · '+src.label;select.append(o)}
-  select.value=String(group.choices[key]||'');field.append(select);grid.append(field)
- }
- const helper=document.createElement('div');helper.className='settings-actions';
- const prefer=document.createElement('button');prefer.type='button';prefer.textContent='Garmin measurements + Strava names';
- prefer.onclick=()=>{for(const sel of grid.querySelectorAll('select')){const key=sel.dataset.field,target=(['name','sport'].includes(key)?'Strava':'Garmin');const src=group.sources.find(v=>v.provider===target&&(key==='route'?v.has_route:key==='telemetry'?v.has_telemetry:v.fields[key]!==null&&v.fields[key]!==undefined));if(src&&[...sel.options].some(o=>o.value===String(src.id)))sel.value=String(src.id)}};
- const save=document.createElement('button');save.type='button';save.textContent='Save source choices';save.className='primary';
- save.onclick=async()=>{const choices={};for(const sel of grid.querySelectorAll('select'))if(sel.value)choices[sel.dataset.field]=Number(sel.value);if(!confirm('Save the selected source preferences for '+Object.keys(choices).length+' data fields? Original files and manually edited values are preserved.'))return;save.disabled=true;try{await duplicateRequest({action:'choose_sources',activity_id:group.activity_id,choices});await refreshStats(true);if(options.onSaved)await options.onSaved();else await refreshDuplicateReview()}catch(e){const status=$('sourceReviewDialog').open?$('sourceReviewStatus'):$('duplicateStatus');status.textContent='Could not save source choices: '+e.message;save.disabled=false}};
- helper.append(prefer,save);card.append(grid,helper);root.append(card);
-}
 $('scanDuplicates').onclick=refreshDuplicateReview;
 $('backupLibrary').onclick=async()=>{
  if(!confirm('Download a full library backup? It contains original GPS routes, settings and sensor measurements. Store the ZIP privately.'))return;
@@ -12553,8 +12635,8 @@ async function lhCalendarRenderDay(){
 $('lhCalBack').onclick=lhReturnMap;
 $('lhCalMonthView').onclick=()=>{lhCalState.view='month';lhCalendarRender()};
 $('lhCalYearView').onclick=()=>{lhCalState.view='year';lhCalendarRender()};
-$('lhCalPrev').onclick=()=>{if(lhCalState.view==='year'){lhCalState.year=Math.max(1900,lhCalState.year-1);lhCalState.day=null;lhCalendarLoad();return}lhCalState.month--;if(lhCalState.month<0){lhCalState.month=11;lhCalState.year=Math.max(1900,lhCalState.year-1);lhCalState.day=null;lhCalendarLoad();return}lhCalState.day=null;lhCalendarRender();lhCalendarRenderDay()};
-$('lhCalNext').onclick=()=>{if(lhCalState.view==='year'){lhCalState.year=Math.min(2100,lhCalState.year+1);lhCalState.day=null;lhCalendarLoad();return}lhCalState.month++;if(lhCalState.month>11){lhCalState.month=0;lhCalState.year=Math.min(2100,lhCalState.year+1);lhCalState.day=null;lhCalendarLoad();return}lhCalState.day=null;lhCalendarRender();lhCalendarRenderDay()};
+$('lhCalPrev').onclick=()=>{if(lhCalState.year<=1900&&(lhCalState.view==='year'||lhCalState.month===0))return;if(lhCalState.view==='year'){lhCalState.year=Math.max(1900,lhCalState.year-1);lhCalState.day=null;lhCalendarLoad();return}lhCalState.month--;if(lhCalState.month<0){lhCalState.month=11;lhCalState.year=Math.max(1900,lhCalState.year-1);lhCalState.day=null;lhCalendarLoad();return}lhCalState.day=null;lhCalendarRender();lhCalendarRenderDay()};
+$('lhCalNext').onclick=()=>{if(lhCalState.year>=2200&&(lhCalState.view==='year'||lhCalState.month===11))return;if(lhCalState.view==='year'){lhCalState.year=Math.min(2200,lhCalState.year+1);lhCalState.day=null;lhCalendarLoad();return}lhCalState.month++;if(lhCalState.month>11){lhCalState.month=0;lhCalState.year=Math.min(2200,lhCalState.year+1);lhCalState.day=null;lhCalendarLoad();return}lhCalState.day=null;lhCalendarRender();lhCalendarRenderDay()};
 $('lhCalToday').onclick=()=>lhCalendarLoad(true);
 $('lhCalLatest').onclick=()=>{lhCalState.view='month';lhCalendarLoad(true)};
 $('lhCalFocus').onchange=()=>{$('activityFocus').value=$('lhCalFocus').value;$('activityFocus').dispatchEvent(new Event('change',{bubbles:true}));};
@@ -13338,6 +13420,8 @@ class Handler(BaseHTTPRequestHandler):
                         connection.execute("DELETE FROM activity_source_choices")
                         connection.execute("DELETE FROM activity_source_baselines")
                         connection.execute("DELETE FROM activities")
+                        connection.execute("DELETE FROM archived_sources")
+                        connection.execute("DELETE FROM archived_preferences")
                         connection.execute("DELETE FROM archived_duplicates")
                         connection.execute("DELETE FROM speed_filter_exceptions")
                         connection.execute("DELETE FROM activity_telemetry")
@@ -13345,9 +13429,12 @@ class Handler(BaseHTTPRequestHandler):
                         connection.execute("DELETE FROM activity_edit_log")
                         connection.execute("DELETE FROM activity_route_repairs")
                         connection.execute("DELETE FROM import_history")
+                        connection.execute("DELETE FROM heatmap_track_cache")
+                        connection.execute("DELETE FROM heatmap_view_cache")
+                        connection.execute("DROP TABLE IF EXISTS heatmap_index_cache")
 
 
-                        connection.execute("DELETE FROM app_settings WHERE key LIKE 'garmin_personal_synced:%' OR key LIKE 'garmin_personal_nogps:%' OR key LIKE 'garmin_history_%'")
+                        connection.execute("DELETE FROM app_settings WHERE key LIKE 'garmin_personal_synced:%' OR key LIKE 'garmin_personal_nogps:%' OR key LIKE 'garmin_personal_saved:%' OR key LIKE 'garmin_history_%'")
                 except sqlite3.Error:
                     self.respond({"error": "Unable to clear local activities"}, 500)
                     return

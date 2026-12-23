@@ -1,6 +1,6 @@
 <div align="center">
 
-# ◈ LibreHeatmaps v1.3.3
+# ◈ LibreHeatmaps v1.3.4
 
 **Free, open-source GPS heatmaps.**  
 *Your data stays local. Your history stays yours.*
